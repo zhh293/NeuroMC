@@ -1,0 +1,17 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+logs/
+mod/.gradle/
+mod/.gradle-user/
+mod/.gradle-bootstrap/
+mod/.runtime-temp/
+mod/build/
+mod/run/
+*.iml
+.idea/
+.vscode/
+.claude/settings.local.json

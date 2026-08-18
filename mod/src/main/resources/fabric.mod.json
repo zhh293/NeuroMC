@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "mcai_companion",
+  "version": "${version}",
+  "name": "MCAI Cyber Companion",
+  "description": "A decoupled, extensible AI companion for Minecraft.",
+  "authors": ["MCAI"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["dev.mcai.companion.McaiCompanionMod"],
+    "client": ["dev.mcai.companion.client.McaiCompanionClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
+

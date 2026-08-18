@@ -1,0 +1,66 @@
+[server]
+host = "127.0.0.1"
+port = 8765
+request_timeout_seconds = 45
+shared_token = ""
+
+[provider]
+# mock 可离线验证整套流程；真实模型使用 openai_compatible。
+name = "mock"
+api_base = ""
+model = ""
+temperature = 0.75
+max_tokens = 800
+
+[memory]
+database = "data/memory.sqlite3"
+recent_message_limit = 16
+relevant_memory_limit = 6
+
+[agent]
+character = "characters/lumi.toml"
+max_actions_per_turn = 4
+autonomy_enabled = true
+autonomy_interval_seconds = 20
+# 0.0 完全被动，0.5 稳健主动，1.0 很有主见。破坏性边界不会因此放开。
+initiative_level = 0.8
+autonomous_gathering = true
+autonomous_crafting = true
+autonomous_combat = true
+# 只允许安全建材、近距离空位和最多 32 方块的受限蓝图。
+autonomous_building = true
+
+[game]
+allowed_actions = [
+  "say",
+  "follow_player",
+  "stay",
+  "roam_freely",
+  "move_to",
+  "look_at_player",
+  "pick_up_nearby",
+  "drop_item",
+  "equip",
+  "unequip",
+  "wander_nearby",
+  "attack_hostile",
+  "mine_block",
+  "place_block",
+  "craft_basic",
+  "sort_inventory",
+  "transfer_container",
+  "sort_container",
+  "use_furnace",
+  "consume_item",
+  "equip_best",
+  "farm_block",
+  "interact_block",
+  "sleep_nearby",
+  "craft_item",
+  "build_blueprint",
+  "remember_waypoint",
+  "go_to_waypoint",
+  "explore_route",
+  "begin_skill",
+  "cancel_skill"
+]

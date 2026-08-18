@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mcai.local/schemas/action-envelope.json",
+  "title": "MCAI companion decision",
+  "type": "object",
+  "required": ["protocol_version", "reply", "actions"],
+  "properties": {
+    "protocol_version": { "const": 1 },
+    "request_id": { "type": "string", "maxLength": 128 },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 300 },
+      "maxItems": 16
+    },
+    "reply": { "type": "string", "maxLength": 600 },
+    "mood": { "type": "string", "maxLength": 40 },
+    "thought": { "type": "string", "maxLength": 300 },
+    "goal": { "type": "string", "maxLength": 200 },
+    "plan": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 200 },
+      "maxItems": 12
+    },
+    "task_status": { "enum": ["continue", "complete"] },
+    "relationship_delta": {
+      "type": "object",
+      "properties": {
+        "trust": { "type": "number", "minimum": -0.05, "maximum": 0.05 },
+        "affection": { "type": "number", "minimum": -0.05, "maximum": 0.05 },
+        "respect": { "type": "number", "minimum": -0.05, "maximum": 0.05 }
+      },
+      "additionalProperties": false
+    },
+    "actions": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "required": ["type", "args"],
+        "properties": {
+          "type": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+          "args": { "type": "object" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

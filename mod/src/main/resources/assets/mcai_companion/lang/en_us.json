@@ -1,0 +1,9 @@
+{
+  "entity.mcai_companion.companion": "Cyber Companion",
+  "text.mcai_companion.no_companion": "No companion is nearby. Use /companion spawn first.",
+  "text.mcai_companion.spawned": "Lumi has entered the world.",
+  "text.mcai_companion.service_offline": "The companion service is offline. Start start-all.bat first.",
+  "text.mcai_companion.inventory_added": "Added to companion inventory: %s",
+  "text.mcai_companion.inventory_returned": "Returned from companion inventory: %s"
+}
+

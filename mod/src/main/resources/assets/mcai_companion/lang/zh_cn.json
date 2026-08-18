@@ -1,0 +1,9 @@
+{
+  "entity.mcai_companion.companion": "赛博伙伴",
+  "text.mcai_companion.no_companion": "附近没有你的赛博伙伴，请先使用 /companion spawn",
+  "text.mcai_companion.spawned": "露米来到了这个世界。",
+  "text.mcai_companion.service_offline": "伙伴服务暂时无法连接，请先运行 start-all.bat",
+  "text.mcai_companion.inventory_added": "已放入伙伴背包：%s",
+  "text.mcai_companion.inventory_returned": "已从伙伴背包取回：%s"
+}
+

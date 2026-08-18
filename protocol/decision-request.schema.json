@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mcai.local/schemas/decision-request.json",
+  "title": "MCAI companion decision request",
+  "type": "object",
+  "required": ["companion_id", "event_type"],
+  "properties": {
+    "companion_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "player_name": { "type": "string", "maxLength": 64 },
+    "message": { "type": "string", "maxLength": 8000 },
+    "event_type": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "request_id": { "type": "string", "maxLength": 128 },
+    "world": { "type": "object" }
+  },
+  "additionalProperties": false
+}
