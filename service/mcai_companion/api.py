@@ -31,8 +31,37 @@ class CompanionServer(ThreadingHTTPServer):
 
 class CompanionHandler(BaseHTTPRequestHandler):
     server: CompanionServer
+    # HTTP/1.1 keeps the connection alive so Java's HttpClient doesn't trip
+    # over a closed socket when reusing pooled connections (a common cause of
+    # ClosedChannelException on the Java side).
+    protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:  # noqa: N802
+        try:
+            self._handle_get()
+        except Exception as error:  # noqa: BLE001 — last-resort guard so the
+            # connection never closes mid-response and Java sees a clean 500.
+            LOGGER.exception("unhandled error in GET %s", self.path)
+            try:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "error": "internal_error", "detail": str(error)[:500],
+                })
+            except Exception:
+                pass
+
+    def do_POST(self) -> None:  # noqa: N802
+        try:
+            self._handle_post()
+        except Exception as error:  # noqa: BLE001 — same last-resort guard.
+            LOGGER.exception("unhandled error in POST %s", self.path)
+            try:
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "error": "internal_error", "detail": str(error)[:500],
+                })
+            except Exception:
+                pass
+
+    def _handle_get(self) -> None:
         route = urlsplit(self.path)
         if route.path == "/health":
             self._json(HTTPStatus.OK, {"status": "ok", "service": "mcai-companion", "version": "0.1.0"})
@@ -56,7 +85,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
             return
         self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def _handle_post(self) -> None:
         if not self._authorized():
             return
         if self.path not in {"/v1/chat", "/v1/events", "/v1/decide", "/v1/results"}:
