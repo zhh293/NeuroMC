@@ -126,42 +126,6 @@ class InitiativePlanner:
             ))
         return self._rank_by_mind(options, mind)
 
-    def ground_autonomous_action(
-        self,
-        context: GameContext,
-        state: dict[str, Any],
-        decision: Decision,
-    ) -> str | None:
-        if context.event_type == "chat" or self.level <= 0.0:
-            return None
-        task = state.get("task") if isinstance(state.get("task"), dict) else {}
-        game_skill = context.world.get("active_skill") if isinstance(context.world.get("active_skill"), dict) else {}
-        durable_task = bool(task.get("id")) and bool(task.get("kind"))
-        if (durable_task and task.get("status") in {"active", "running", "waiting"}) \
-            or game_skill.get("status") in {"running", "waiting"}:
-            return None
-        action_types = {action.type for action in decision.actions}
-        operational = action_types - {"say", "look_at_player", "wander_nearby", "move_to"}
-        options = self.options(context, state)
-        if not options:
-            return None
-
-        top = options[0]
-        # A model-selected concrete action takes precedence over the fallback.
-        if operational:
-            return None
-        action = self._action_for(top.suggested_action, context.world)
-        if action is None or action.type in action_types:
-            return None
-        # Replace aimless wandering when a concrete opportunity is visible.
-        decision.actions = [
-            item for item in decision.actions if item.type not in {"wander_nearby", "move_to", "look_at_player"}
-        ]
-        decision.actions.append(action)
-        if not decision.goal or decision.goal in {"熟悉附近环境", "认识周围的世界"}:
-            decision.goal = top.goal
-        return f"自主意图兜底：{top.reason}，已补全 {action.type} 动作"
-
     def enforce_permissions(self, context: GameContext, decision: Decision) -> list[str]:
         if context.event_type == "chat":
             return []

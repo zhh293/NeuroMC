@@ -7,6 +7,7 @@ import dev.mcai.companion.service.CompanionAutonomyController;
 import dev.mcai.companion.service.CompanionChatListener;
 import dev.mcai.companion.service.CompanionReflexController;
 import dev.mcai.companion.service.CompanionSkillController;
+import dev.mcai.companion.service.PendingActionTracker;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.object.builder.v1.entity.FabricDefaultAttributeRegistry;
 import org.slf4j.Logger;
@@ -24,6 +25,7 @@ public final class McaiCompanionMod implements ModInitializer {
         CompanionReflexController.register();
         CompanionAutonomyController.register();
         CompanionSkillController.register();
+        PendingActionTracker.register();
         LOGGER.info("MCAI Cyber Companion initialized");
     }
 }

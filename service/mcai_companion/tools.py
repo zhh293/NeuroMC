@@ -1,24 +1,80 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 
 Validator = Callable[[dict[str, Any]], tuple[bool, str]]
 
 
+# Reusable JSON schema fragments ------------------------------------------------
+_NUMBER = {"type": "number"}
+_INTEGER = {"type": "integer"}
+_STRING = {"type": "string"}
+_OPTIONAL_RADIUS = {"type": "number", "minimum": 1, "maximum": 16, "default": 6}
+_PICKUP_RADIUS = {"type": "number", "minimum": 1, "maximum": 8, "default": 4}
+_COMBAT_RADIUS = {"type": "number", "minimum": 2, "maximum": 12, "default": 8}
+_EQUIPMENT_SLOT = {"type": "string", "enum": ["mainhand", "offhand", "head", "chest", "legs", "feet"]}
+_COORDS = {
+    "x": _NUMBER,
+    "y": _NUMBER,
+    "z": _NUMBER,
+}
+
+
+def _coords(required: bool = True) -> dict[str, Any]:
+    schema = {"type": "object", "properties": dict(_COORDS)}
+    if required:
+        schema["required"] = ["x", "y", "z"]
+    return schema
+
+
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
+    """A tool exposed to the LLM via native function-calling.
+
+    ``parameters`` is a JSON Schema dict in the shape OpenAI/DeepSeek expect
+    for the ``tools`` field. ``validator`` is an optional runtime check that
+    runs *after* schema validation and may consult the live world snapshot
+    (e.g. "target slot must not be empty") — it returns ``(ok, reason)``.
+    """
+
     name: str
     description: str
-    arguments: dict[str, str]
+    parameters: dict[str, Any]
     validator: Validator
+    # Schema fragments are shared by reference; mutators are forbidden. Keep
+    # this sentinel so dataclass(eq=True) stays cheap without deep-copying.
+    _frozen: bool = field(default=True, repr=False, compare=False)
 
     def prompt_line(self) -> str:
-        args = ", ".join(f"{key}:{value}" for key, value in self.arguments.items()) or "无"
-        return f"- {self.name}({args})：{self.description}"
+        props = self.parameters.get("properties", {})
+        required = set(self.parameters.get("required", []))
+        if not props:
+            return f"- {self.name}()：{self.description}"
+        parts: list[str] = []
+        for name, spec in props.items():
+            kind = _render_type(spec)
+            optional = "" if name in required else "?"
+            parts.append(f"{name}{optional}:{kind}")
+        return f"- {self.name}({', '.join(parts)})：{self.description}"
 
 
+def _render_type(spec: dict[str, Any]) -> str:
+    if "enum" in spec:
+        return "|".join(str(v) for v in spec["enum"])
+    kind = spec.get("type", "?")
+    constraints = ""
+    if "minimum" in spec and "maximum" in spec:
+        constraints = f"[{spec['minimum']}..{spec['maximum']}]"
+    if kind == "array":
+        items = spec.get("items", {})
+        inner = _render_type(items) if isinstance(items, dict) else "?"
+        return f"array<{inner}>"
+    return f"{kind}{constraints}"
+
+
+# Validators --------------------------------------------------------------------
 def _always(_: dict[str, Any]) -> tuple[bool, str]:
     return True, ""
 
@@ -40,8 +96,7 @@ def _move(args: dict[str, Any]) -> tuple[bool, str]:
 
 
 def _slot(args: dict[str, Any]) -> tuple[bool, str]:
-    valid = {"mainhand", "offhand", "head", "chest", "legs", "feet"}
-    if args.get("slot") not in valid:
+    if args.get("slot") not in {"mainhand", "offhand", "head", "chest", "legs", "feet"}:
         return False, "slot 必须是 mainhand/offhand/head/chest/legs/feet"
     return True, ""
 
@@ -66,13 +121,6 @@ def _drop(args: dict[str, Any]) -> tuple[bool, str]:
     return True, ""
 
 
-def _radius(args: dict[str, Any]) -> tuple[bool, str]:
-    radius = args.get("radius", 4)
-    if not isinstance(radius, (int, float)) or not 1 <= float(radius) <= 16:
-        return False, "radius 必须是 1 到 16 之间的数字"
-    return True, ""
-
-
 def _pickup_radius(args: dict[str, Any]) -> tuple[bool, str]:
     radius = args.get("radius", 4)
     if not isinstance(radius, (int, float)) or not 1 <= float(radius) <= 8:
@@ -87,6 +135,13 @@ def _combat_radius(args: dict[str, Any]) -> tuple[bool, str]:
     return True, ""
 
 
+def _radius(args: dict[str, Any]) -> tuple[bool, str]:
+    radius = args.get("radius", 6)
+    if not isinstance(radius, (int, float)) or not 1 <= float(radius) <= 16:
+        return False, "radius 必须是 1 到 16 之间的数字"
+    return True, ""
+
+
 def _place(args: dict[str, Any]) -> tuple[bool, str]:
     valid, reason = _move(args)
     if not valid:
@@ -98,8 +153,7 @@ def _place(args: dict[str, Any]) -> tuple[bool, str]:
 
 
 def _craft(args: dict[str, Any]) -> tuple[bool, str]:
-    recipes = {"planks", "sticks", "crafting_table", "torches"}
-    if args.get("recipe") not in recipes:
+    if args.get("recipe") not in {"planks", "sticks", "crafting_table", "torches"}:
         return False, "recipe 必须是 planks/sticks/crafting_table/torches"
     batches = args.get("batches", 1)
     if not isinstance(batches, int) or not 1 <= batches <= 4:
@@ -112,10 +166,6 @@ def _resource_id(value: Any) -> bool:
         return False
     allowed = set("abcdefghijklmnopqrstuvwxyz0123456789_-.:/")
     return all(char in allowed for char in value.lower())
-
-
-def _block_action(args: dict[str, Any]) -> tuple[bool, str]:
-    return _move(args)
 
 
 def _container(args: dict[str, Any]) -> tuple[bool, str]:
@@ -187,18 +237,8 @@ def _waypoint(args: dict[str, Any]) -> tuple[bool, str]:
 
 def _begin_skill(args: dict[str, Any]) -> tuple[bool, str]:
     kinds = {
-        "collect_blocks",
-        "collect_drops",
-        "explore",
-        "travel",
-        "follow",
-        "guard",
-        "craft",
-        "smelt",
-        "place",
-        "build",
-        "farm",
-        "store",
+        "collect_blocks", "collect_drops", "explore", "travel", "follow",
+        "guard", "craft", "smelt", "place", "build", "farm", "store",
     }
     if args.get("kind") not in kinds:
         return False, "kind 必须是 collect_blocks/collect_drops/explore/travel/follow/guard/craft/smelt/place/build/farm/store"
@@ -239,60 +279,192 @@ class ToolRegistry:
         return self._tools.get(name)
 
     def describe(self, allowed: frozenset[str]) -> str:
-        return "\n".join(self._tools[name].prompt_line() for name in sorted(allowed) if name in self._tools)
+        return "\n".join(
+            self._tools[name].prompt_line()
+            for name in sorted(allowed)
+            if name in self._tools
+        )
 
     def public_specs(self, allowed: frozenset[str]) -> list[dict[str, Any]]:
+        """Stable introspection shape exposed at ``/v1/actions``."""
         return [
-            {"name": tool.name, "description": tool.description, "arguments": tool.arguments}
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+            }
+            for name, tool in sorted(self._tools.items())
+            if name in allowed
+        ]
+
+    def public_tool_specs(self, allowed: frozenset[str]) -> list[dict[str, Any]]:
+        """OpenAI/DeepSeek ``tools`` array shape for native function-calling."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                },
+            }
             for name, tool in sorted(self._tools.items())
             if name in allowed
         ]
 
 
+def _optional(spec: dict[str, Any]) -> dict[str, Any]:
+    """Mark a property optional by cloning (schemas are shared singletons)."""
+    return {**spec}
+
+
 def default_registry() -> ToolRegistry:
     registry = ToolRegistry()
-    registry.register(ToolSpec("say", "在游戏里说一句话", {"text": "string"}, _text))
-    registry.register(ToolSpec("follow_player", "开始跟随发出请求的玩家", {}, _always))
-    registry.register(ToolSpec("stay", "留在原地并停止跟随", {}, _always))
-    registry.register(ToolSpec("roam_freely", "解除持续跟随和坐下状态，按自己的目标自由活动", {}, _always))
-    registry.register(ToolSpec("move_to", "移动到指定方块坐标", {"x": "number", "y": "number", "z": "number"}, _move))
-    registry.register(ToolSpec("look_at_player", "看向发出请求的玩家", {}, _always))
-    registry.register(ToolSpec("pick_up_nearby", "捡起附近属于自己的掉落物", {"radius": "number, 1..8"}, _pickup_radius))
-    registry.register(ToolSpec("drop_item", "从伙伴背包丢出物品", {"slot": "integer", "count": "integer"}, _drop))
-    registry.register(ToolSpec("equip", "从伙伴背包装备物品", {"inventory_slot": "integer", "slot": "equipment slot"}, _equip))
-    registry.register(ToolSpec("unequip", "把装备放回伙伴背包", {"slot": "equipment slot"}, _slot))
-    registry.register(ToolSpec("wander_nearby", "在当前位置附近自主闲逛", {"radius": "number, 1..16"}, _radius))
-    registry.register(ToolSpec("attack_hostile", "攻击附近最近的敌对生物；绝不攻击玩家、中立或友善生物", {"radius": "number, 2..12"}, _combat_radius))
-    registry.register(ToolSpec("mine_block", "挖掘 nearby_mineable_blocks 中的准确坐标；可挖任意普通可破坏方块，包括建筑和容器", {"x": "number", "y": "number", "z": "number"}, _move))
-    registry.register(ToolSpec("place_block", "使用伙伴背包指定槽位的方块，在近距离可替换空位放置一块", {"x": "number", "y": "number", "z": "number", "inventory_slot": "integer, 0..17"}, _place))
-    registry.register(ToolSpec("craft_basic", "用伙伴背包材料合成基础生存物品；batches 是配方执行批次数，不是产出数量，同一配方单轮只调用一次", {"recipe": "planks|sticks|crafting_table|torches", "batches": "integer, 1..4"}, _craft))
-    registry.register(ToolSpec("sort_inventory", "合并同类堆叠并按物品 ID 整理伙伴背包", {}, _always))
-    registry.register(ToolSpec("transfer_container", "在 nearby_containers 指定容器与伙伴背包之间存取物品；deposit 的 slot 是伙伴槽，withdraw 的 slot 是容器槽", {"x": "number", "y": "number", "z": "number", "mode": "deposit|withdraw", "slot": "integer", "count": "integer"}, _container))
-    registry.register(ToolSpec("sort_container", "合并堆叠并按物品 ID 整理观察到的箱子或其他容器", {"x": "number", "y": "number", "z": "number"}, _block_action))
-    registry.register(ToolSpec("use_furnace", "向观察到的熔炉装入原料/燃料或收取产物", {"x": "number", "y": "number", "z": "number", "mode": "load_input|load_fuel|collect_output", "inventory_slot": "integer"}, _furnace))
-    registry.register(ToolSpec("consume_item", "从伙伴背包吃掉一份食物以恢复生命", {"inventory_slot": "integer, 0..17"}, _inventory_slot))
-    registry.register(ToolSpec("equip_best", "根据当前背包自动换上更合适的武器、盾牌和护甲，并显示手持物", {}, _always))
-    registry.register(ToolSpec("farm_block", "收割并补种 nearby_farm_blocks 中成熟的作物坐标", {"x": "number", "y": "number", "z": "number"}, _block_action))
-    registry.register(ToolSpec("interact_block", "操作观察到的门、栅栏门、拉杆或按钮", {"x": "number", "y": "number", "z": "number"}, _block_action))
-    registry.register(ToolSpec("sleep_nearby", "走到观察到的床边并躺下休息，天亮后自动起身", {"x": "number", "y": "number", "z": "number"}, _block_action))
-    registry.register(ToolSpec("craft_item", "使用服务器当前配方表从伙伴背包合成任意普通工作台配方；item 可为产物或配方 ID", {"item": "resource_location", "batches": "integer, 1..8"}, _craft_item))
-    registry.register(ToolSpec("build_blueprint", "用自身建材执行受限多方块蓝图；最多 32 方块且必须在近距离安全空位", {"blueprint": "marker|wall|floor|shelter", "x": "number", "y": "number", "z": "number", "material_slot": "integer", "size": "integer, 1..5"}, _blueprint))
-    registry.register(ToolSpec("remember_waypoint", "把当前位置或给定坐标记成命名地标", {"name": "string", "x": "optional number", "y": "optional number", "z": "optional number"}, _waypoint))
-    registry.register(ToolSpec("go_to_waypoint", "前往已经记住的命名地标", {"name": "string"}, _waypoint))
-    registry.register(ToolSpec("explore_route", "向一个安全的随机方向探索并记住出发位置", {"radius": "number, 1..16"}, _radius))
+    registry.register(ToolSpec(
+        "say", "在游戏里说一句话",
+        {"type": "object", "properties": {"text": {**_STRING, "minLength": 1, "maxLength": 300}}, "required": ["text"]},
+        _text,
+    ))
+    registry.register(ToolSpec("follow_player", "开始持续跟随发出请求的玩家；用于玩家明确要求跟随", {"type": "object", "properties": {"player_directed": {"type": "boolean", "default": True}}}, _always))
+    registry.register(ToolSpec("stay", "留在原地并停止跟随", {"type": "object", "properties": {}}, _always))
+    registry.register(ToolSpec("roam_freely", "解除持续跟随和坐下状态，按自己的目标自由活动", {"type": "object", "properties": {}}, _always))
+    registry.register(ToolSpec("move_to", "移动到指定方块坐标", _coords(), _move))
+    registry.register(ToolSpec("look_at_player", "看向发出请求的玩家", {"type": "object", "properties": {}}, _always))
+    registry.register(ToolSpec(
+        "pick_up_nearby",
+        "捡起附近属于伙伴的掉落物",
+        {"type": "object", "properties": {"radius": _PICKUP_RADIUS}},
+        _pickup_radius,
+    ))
+    registry.register(ToolSpec(
+        "drop_item", "从伙伴背包丢出物品",
+        {"type": "object", "properties": {"slot": _INTEGER, "count": _INTEGER}, "required": ["slot"]},
+        _drop,
+    ))
+    registry.register(ToolSpec(
+        "equip", "从伙伴背包装备物品到指定装备位",
+        {"type": "object", "properties": {"inventory_slot": _INTEGER, "slot": _EQUIPMENT_SLOT}, "required": ["inventory_slot", "slot"]},
+        _equip,
+    ))
+    registry.register(ToolSpec(
+        "unequip", "把指定装备位的物品放回伙伴背包",
+        {"type": "object", "properties": {"slot": _EQUIPMENT_SLOT}, "required": ["slot"]},
+        _slot,
+    ))
+    registry.register(ToolSpec(
+        "wander_nearby", "在当前位置附近自主闲逛",
+        {"type": "object", "properties": {"radius": _OPTIONAL_RADIUS}},
+        _radius,
+    ))
+    registry.register(ToolSpec(
+        "attack_hostile",
+        "攻击附近最近的敌对生物；绝不攻击玩家、中立或友善生物",
+        {"type": "object", "properties": {"radius": _COMBAT_RADIUS}},
+        _combat_radius,
+    ))
+    registry.register(ToolSpec(
+        "mine_block",
+        "挖掘 nearby_mineable_blocks 中的准确坐标；可挖任意普通可破坏方块，包括建筑和容器方块",
+        _coords(),
+        _move,
+    ))
+    registry.register(ToolSpec(
+        "place_block", "使用伙伴背包指定槽位的方块，在近距离可替换空位放置一块",
+        {"type": "object", "properties": {**_COORDS, "inventory_slot": _INTEGER}, "required": ["x", "y", "z", "inventory_slot"]},
+        _place,
+    ))
+    registry.register(ToolSpec(
+        "craft_basic",
+        "用伙伴背包材料合成基础生存物品；batches 是配方执行批次数，不是产出数量，同一配方单轮只调用一次",
+        {"type": "object", "properties": {
+            "recipe": {"type": "string", "enum": ["planks", "sticks", "crafting_table", "torches"]},
+            "batches": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
+        }, "required": ["recipe"]},
+        _craft,
+    ))
+    registry.register(ToolSpec("sort_inventory", "合并同类堆叠并按物品 ID 整理伙伴背包", {"type": "object", "properties": {}}, _always))
+    registry.register(ToolSpec(
+        "transfer_container",
+        "在 nearby_containers 指定容器与伙伴背包之间存取物品；deposit 的 slot 是伙伴槽，withdraw 的 slot 是容器槽",
+        {"type": "object", "properties": {**_COORDS, "mode": {"type": "string", "enum": ["deposit", "withdraw"]}, "slot": _INTEGER, "count": _INTEGER}, "required": ["x", "y", "z", "mode", "slot", "count"]},
+        _container,
+    ))
+    registry.register(ToolSpec(
+        "sort_container", "合并堆叠并按物品 ID 整理观察到的箱子或其他容器",
+        _coords(),
+        _move,
+    ))
+    registry.register(ToolSpec(
+        "use_furnace", "向观察到的熔炉装入原料/燃料或收取产物",
+        {"type": "object", "properties": {**_COORDS, "mode": {"type": "string", "enum": ["load_input", "load_fuel", "collect_output"]}, "inventory_slot": _INTEGER}, "required": ["x", "y", "z", "mode"]},
+        _furnace,
+    ))
+    registry.register(ToolSpec(
+        "consume_item", "从伙伴背包吃掉一份食物以恢复生命",
+        {"type": "object", "properties": {"inventory_slot": _INTEGER}, "required": ["inventory_slot"]},
+        _inventory_slot,
+    ))
+    registry.register(ToolSpec("equip_best", "根据当前背包自动换上更合适的武器、盾牌和护甲，并显示手持物", {"type": "object", "properties": {}}, _always))
+    registry.register(ToolSpec(
+        "farm_block", "收割并补种 nearby_farm_blocks 中成熟的作物坐标",
+        _coords(),
+        _move,
+    ))
+    registry.register(ToolSpec(
+        "interact_block", "操作观察到的门、栅栏门、拉杆或按钮",
+        _coords(),
+        _move,
+    ))
+    registry.register(ToolSpec(
+        "sleep_nearby", "走到观察到的床边并躺下休息，天亮后自动起身",
+        _coords(),
+        _move,
+    ))
+    registry.register(ToolSpec(
+        "craft_item",
+        "使用服务器当前配方表从伙伴背包合成任意普通工作台配方；item 可为产物或配方 ID",
+        {"type": "object", "properties": {"item": _STRING, "batches": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1}}, "required": ["item"]},
+        _craft_item,
+    ))
+    registry.register(ToolSpec(
+        "build_blueprint",
+        "用自身建材执行受限多方块蓝图；最多 32 方块且必须在近距离安全空位",
+        {"type": "object", "properties": {
+            "blueprint": {"type": "string", "enum": ["marker", "wall", "floor", "shelter"]},
+            **_COORDS, "material_slot": _INTEGER,
+            "size": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+        }, "required": ["blueprint", "x", "y", "z", "material_slot"]},
+        _blueprint,
+    ))
+    registry.register(ToolSpec(
+        "remember_waypoint", "把当前位置或给定坐标记成命名地标",
+        {"type": "object", "properties": {"name": {**_STRING, "maxLength": 32}, "x": _NUMBER, "y": _NUMBER, "z": _NUMBER}, "required": ["name"]},
+        _waypoint,
+    ))
+    registry.register(ToolSpec(
+        "go_to_waypoint", "前往已经记住的命名地标",
+        {"type": "object", "properties": {"name": _STRING}, "required": ["name"]},
+        _waypoint,
+    ))
+    registry.register(ToolSpec(
+        "explore_route", "向一个安全的随机方向探索并记住出发位置",
+        {"type": "object", "properties": {"radius": _OPTIONAL_RADIUS}},
+        _radius,
+    ))
     registry.register(ToolSpec(
         "begin_skill",
         "启动可持续执行、会自行寻路和验证完成条件的高层技能；用于采集、拾取、探索、跟随、守卫、合成、熔炼、放置设施、建造、农耕或仓储，不要把多步任务拆成坐标动作",
-        {
-            "kind": "collect_blocks|collect_drops|explore|travel|follow|guard|craft|smelt|place|build|farm|store",
-            "target": "block/item id, fragment, hostile or *",
-            "count": "integer, 1..256",
-            "radius": "number, 2..48",
-            "return_to_player": "optional boolean",
-            "player_directed": "optional boolean",
-            "x/y/z": "travel 技能必需的目标坐标",
-        },
+        {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": ["collect_blocks", "collect_drops", "explore", "travel", "follow", "guard", "craft", "smelt", "place", "build", "farm", "store"]},
+            "target": {"type": "string", "default": "*"},
+            "count": {"type": "integer", "minimum": 1, "maximum": 256, "default": 1},
+            "radius": {"type": "number", "minimum": 2, "maximum": 48, "default": 24},
+            "task_id": {"type": "string"},
+            "return_to_player": {"type": "boolean"},
+            "player_directed": {"type": "boolean"},
+            "x": _NUMBER, "y": _NUMBER, "z": _NUMBER,
+        }, "required": ["kind"]},
         _begin_skill,
     ))
-    registry.register(ToolSpec("cancel_skill", "取消当前持续技能；用于玩家要求停下、换任务或角色主动放弃受阻任务", {}, _always))
+    registry.register(ToolSpec("cancel_skill", "取消当前持续技能；用于玩家要求停下、换任务或角色主动放弃受阻任务", {"type": "object", "properties": {}}, _always))
     return registry

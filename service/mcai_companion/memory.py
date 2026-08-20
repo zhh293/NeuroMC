@@ -29,6 +29,49 @@ class Episode:
     created_at: str
 
 
+def _trigrams(text: str) -> set[str]:
+    """Character trigrams over a normalized text.
+
+    Works for both Latin and CJK because trigrams span semantic fragments
+    ("挖矿" → {"挖矿", "_挖", "矿_"} where _ is a word boundary). Far better
+    recall on paraphrase than ``LIKE %word%``.
+    """
+    if not text:
+        return set()
+    # Normalize: lowercase, split on whitespace + common punctuation, pad
+    # each token with leading/trailing space so bigrams capture word starts.
+    normalized = text.lower()
+    for char in "，。！？、,.!?;；:\n\t{}[]()\"'\"":
+        normalized = normalized.replace(char, " ")
+    tokens = [token for token in normalized.split() if token]
+    trigrams: set[str] = set()
+    for token in tokens:
+        padded = f" {token} "
+        if len(padded) < 3:
+            trigrams.add(padded)
+            continue
+        for i in range(len(padded) - 2):
+            trigrams.add(padded[i : i + 3])
+        # Also add the full short tokens (e.g., "go") for exact-match boost.
+        if len(token) <= 3:
+            trigrams.add(token)
+    return trigrams
+
+
+def _recency_decay(created_at: str, now: datetime) -> float:
+    """exp(-Δt / 30 days) so old memories stay accessible but lose weight."""
+    try:
+        then = datetime.fromisoformat(created_at)
+    except (TypeError, ValueError):
+        return 0.0
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    delta_seconds = max(0.0, (now - then).total_seconds())
+    days = delta_seconds / 86400.0
+    import math
+    return math.exp(-days / 30.0)
+
+
 class MemoryStore:
     """Small, durable memory store with no external database dependency."""
 
@@ -152,30 +195,42 @@ class MemoryStore:
         return [Memory(**dict(row)) for row in reversed(rows)]
 
     def search(self, companion_id: str, query: str, limit: int) -> list[Memory]:
-        normalized = query
-        for punctuation in "，。！？、,.!?;；:\n\t":
-            normalized = normalized.replace(punctuation, " ")
-        tokens: list[str] = []
-        for part in normalized.split():
-            if part not in tokens:
-                tokens.append(part)
-            if len(part) >= 4 and not part.isascii():
-                for index in range(len(part) - 1):
-                    pair = part[index : index + 2]
-                    if pair not in tokens:
-                        tokens.append(pair)
-        if not tokens:
+        """Trigram-Jaccard semantic retrieval with recency decay.
+
+        Tokenizes the query into character trigrams (good for CJK and Latin
+        alike) and scores each memory by Jaccard similarity × exp(-Δt / 30d).
+        Much better recall than ``LIKE %token%`` on paraphrase.
+        """
+        query_trigrams = _trigrams(query)
+        if not query_trigrams:
             return []
-        clauses = " OR ".join("content LIKE ?" for _ in tokens[:6])
-        parameters: list[Any] = [companion_id, *[f"%{token}%" for token in tokens[:6]], max(0, limit)]
-        sql = (
-            "SELECT role, content, importance, created_at FROM memories "
-            f"WHERE companion_id = ? AND ({clauses}) "
-            "ORDER BY importance DESC, id DESC LIMIT ?"
-        )
         with self._lock, self._connect() as connection:
-            rows = connection.execute(sql, parameters).fetchall()
-        return [Memory(**dict(row)) for row in rows]
+            rows = connection.execute(
+                "SELECT role, content, importance, created_at FROM memories "
+                "WHERE companion_id = ? ORDER BY id DESC LIMIT 256",
+                (companion_id,),
+            ).fetchall()
+        now = datetime.now(UTC)
+        scored: list[tuple[float, Memory]] = []
+        for row in rows:
+            content = row["content"] or ""
+            content_trigrams = _trigrams(content)
+            if not content_trigrams:
+                continue
+            intersection = len(query_trigrams & content_trigrams)
+            if intersection == 0:
+                continue
+            union = len(query_trigrams | content_trigrams)
+            jaccard = intersection / union if union else 0.0
+            recency = _recency_decay(row["created_at"], now)
+            importance = float(row["importance"]) if isinstance(row["importance"], (int, float)) else 0.5
+            score = jaccard * (0.5 + 0.5 * recency) * (0.6 + 0.4 * importance)
+            scored.append((score, Memory(
+                role=row["role"], content=content,
+                importance=importance, created_at=row["created_at"],
+            )))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [m for _, m in scored[: max(0, limit)]]
 
     def append_episode(
         self,
@@ -209,28 +264,39 @@ class MemoryStore:
             )
 
     def relevant_episodes(self, companion_id: str, query: str, limit: int) -> list[Episode]:
-        tokens = self._query_tokens(query)
-        if tokens:
-            clauses = " OR ".join("summary LIKE ? OR outcome LIKE ?" for _ in tokens[:6])
-            parameters: list[Any] = [companion_id]
-            for token in tokens[:6]:
-                parameters.extend((f"%{token}%", f"%{token}%"))
-            parameters.append(max(0, limit))
-            sql = (
-                "SELECT event_type, summary, outcome, salience, location_json, participants_json, created_at "
-                f"FROM episodes WHERE companion_id = ? AND ({clauses}) "
-                "ORDER BY salience DESC, id DESC LIMIT ?"
-            )
-        else:
-            parameters = [companion_id, max(0, limit)]
-            sql = (
-                "SELECT event_type, summary, outcome, salience, location_json, participants_json, created_at "
-                "FROM episodes WHERE companion_id = ? ORDER BY salience DESC, id DESC LIMIT ?"
-            )
+        """Trigram-Jaccard semantic retrieval over episode summaries.
+
+        Falls back to salience ordering when the query is empty. Combines
+        similarity × recency × salience so old important memories still surface
+        but fresh on-topic ones win.
+        """
+        query_trigrams = _trigrams(query)
         with self._lock, self._connect() as connection:
-            rows = connection.execute(sql, parameters).fetchall()
-        episodes: list[Episode] = []
+            rows = connection.execute(
+                "SELECT event_type, summary, outcome, salience, location_json, participants_json, created_at "
+                "FROM episodes WHERE companion_id = ? "
+                "ORDER BY salience DESC, id DESC LIMIT 256",
+                (companion_id,),
+            ).fetchall()
+        now = datetime.now(UTC)
+        scored: list[tuple[float, Episode]] = []
         for row in rows:
+            summary = row["summary"] or ""
+            outcome = row["outcome"] or ""
+            text = summary + " " + outcome
+            content_trigrams = _trigrams(text)
+            similarity = 0.0
+            if query_trigrams and content_trigrams:
+                intersection = len(query_trigrams & content_trigrams)
+                if intersection > 0:
+                    similarity = intersection / len(query_trigrams | content_trigrams)
+            elif not query_trigrams:
+                similarity = 0.3  # neutral baseline when no query
+            else:
+                continue
+            recency = _recency_decay(row["created_at"], now)
+            salience = float(row["salience"]) if isinstance(row["salience"], (int, float)) else 0.5
+            score = similarity * (0.4 + 0.6 * recency) + 0.15 * salience * recency
             location: dict[str, Any] = {}
             participants: list[str] = []
             try:
@@ -245,15 +311,19 @@ class MemoryStore:
                     participants = [str(item)[:64] for item in parsed_participants[:8]]
             except (TypeError, json.JSONDecodeError):
                 pass
-            episodes.append(Episode(
-                event_type=row["event_type"], summary=row["summary"], outcome=row["outcome"],
-                salience=float(row["salience"]), location=location,
+            scored.append((score, Episode(
+                event_type=row["event_type"], summary=summary, outcome=outcome,
+                salience=salience, location=location,
                 participants=participants, created_at=row["created_at"],
-            ))
-        return episodes
+            )))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [e for _, e in scored[: max(0, limit)]]
 
     @staticmethod
     def _query_tokens(query: str) -> list[str]:
+        # Retained for backward compat — unused now that search/relevant_episodes
+        # use the module-level _trigrams helper. Kept as a small token list for
+        # any external caller that depended on it.
         normalized = query
         for punctuation in "，。！？、,.!?;；:\n\t{}[]()\"'":
             normalized = normalized.replace(punctuation, " ")
@@ -261,11 +331,6 @@ class MemoryStore:
         for part in normalized.split():
             if len(part) >= 2 and part not in tokens:
                 tokens.append(part[:80])
-            if len(part) >= 4 and not part.isascii():
-                for index in range(min(len(part) - 1, 8)):
-                    pair = part[index : index + 2]
-                    if pair not in tokens:
-                        tokens.append(pair)
         return tokens[:12]
 
     def get_state(self, companion_id: str, initial: dict[str, float]) -> dict[str, Any]:

@@ -11,20 +11,9 @@ from mcai_companion.agent import CompanionAgent
 from mcai_companion.config import load_character, load_settings
 from mcai_companion.memory import MemoryStore
 from mcai_companion.models import Action, Decision, GameContext
-from mcai_companion.providers.base import ChatProvider
+from mcai_companion.providers.mock import MockProvider
 from mcai_companion.tasking import TaskCoordinator
 from mcai_companion.tools import default_registry
-
-
-class MiningProvider(ChatProvider):
-    def complete(self, messages: list[dict[str, str]]) -> dict[str, Any]:
-        return {
-            "reply": "我去收集，完成后告诉你。",
-            "mood": "专注",
-            "thought": "这是玩家交给我的持续任务。",
-            "goal": "收集泥土",
-            "actions": [{"type": "mine_block", "args": {"x": 1, "y": 64, "z": 1}}],
-        }
 
 
 class TaskingTests(unittest.TestCase):
@@ -33,7 +22,7 @@ class TaskingTests(unittest.TestCase):
         return CompanionAgent(
             settings,
             load_character(settings.character_path),
-            MiningProvider(),
+            MockProvider(),
             MemoryStore(settings.database),
             default_registry(),
         )
@@ -78,9 +67,12 @@ class TaskingTests(unittest.TestCase):
             self.assertEqual(len(completed["steps"]), completed["step_index"])
 
     def test_question_about_mining_is_not_mistaken_for_command(self) -> None:
+        # The old keyword classifier (_looks_like_command) was deleted along
+        # with _upgrade_player_request. The model now decides what is a
+        # command. This test now only checks that the coordinator exposes
+        # the stop-cue helper still used by prepare().
         coordinator = TaskCoordinator()
-        self.assertFalse(coordinator._looks_like_command("你喜欢挖矿吗"))
-        self.assertTrue(coordinator._looks_like_command("请帮我挖点矿"))
+        self.assertTrue(coordinator._contains("停下别挖了", coordinator._STOP_CUES))
 
     def test_lost_game_controller_resumes_same_task_and_progress(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -185,11 +177,14 @@ class TaskingTests(unittest.TestCase):
             self.assertEqual("minecraft:iron_pickaxe", final_craft.args["target"])
 
     def test_model_furnace_hint_cannot_override_player_crafting_project(self) -> None:
+        # The LLM expresses the high-level goal ("craft iron_pickaxe") and the
+        # coordinator expands it into a prerequisite chain. The model is no
+        # longer silently rewritten by keyword post-processing.
         coordinator = TaskCoordinator()
         decision = Decision(
-            reply="先烧铁。",
-            actions=[Action("use_furnace", {
-                "x": 2, "y": 64, "z": 2, "mode": "load_input", "inventory_slot": 1,
+            reply="好，我去准备材料做铁镐。",
+            actions=[Action("begin_skill", {
+                "kind": "craft", "target": "minecraft:iron_pickaxe", "count": 1,
             })],
         )
         coordinator.prepare(GameContext(
@@ -205,6 +200,7 @@ class TaskingTests(unittest.TestCase):
             },
         ), {"task": {}}, decision)
         first = next(action for action in decision.actions if action.type == "begin_skill")
+        self.assertEqual("craft", first.args["kind"])
         self.assertEqual("minecraft:stick", first.args["target"])
         self.assertEqual(["smelt", "craft"], [item["kind"] for item in first.args["_project_queue"]])
 

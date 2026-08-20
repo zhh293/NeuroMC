@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -40,6 +39,14 @@ class CompanionAgent:
         self.tasks = TaskCoordinator()
 
     def decide(self, context: GameContext) -> tuple[Decision, list[str]]:
+        """Run a native tool-calling ReAct loop with the LLM.
+
+        The model decides what to do; Python only (a) validates each tool call
+        against the live world snapshot and (b) feeds the validation result
+        back as a ``role:"tool"`` message so the model can correct course in
+        the next turn. No keyword post-processing, no skill rewriting — the
+        model's tool_calls are the source of truth.
+        """
         identity = self.character.get("identity", {})
         relationship = self.character.get("relationship", {})
         state = self.memory.get_state(context.companion_id, relationship)
@@ -62,7 +69,8 @@ class CompanionAgent:
         episodes = self.memory.relevant_episodes(
             context.companion_id, retrieval_query, self.settings.relevant_memory_limit,
         )
-        messages = [
+        tools = self.registry.public_tool_specs(self.settings.allowed_actions)
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_prompt(state, relevant, episodes)},
             *[{"role": item.role, "content": item.content} for item in recent],
             {"role": "user", "content": self._user_prompt(context, state)},
@@ -75,46 +83,122 @@ class CompanionAgent:
                 importance=0.6 if context.event_type == "chat" else 0.45,
                 tags=[context.event_type],
             )
-        try:
-            raw = self.provider.complete(messages)
-            decision = self._parse(raw)
-        except (ProviderError, ValueError, TypeError, KeyError) as error:
-            decision = Decision(
-                reply=f"我刚才没能整理好决定，但我还在。请再说一次，或者让我先观察一下。（{error}）",
-                mood="困惑",
-                thought="决策格式或模型服务异常，保持安全并明确反馈。",
-                actions=[],
-            )
-        self._ground_explicit_intent(context, decision)
-        autonomy_warnings = self.initiative.enforce_permissions(context, decision)
-        initiative_warning = self.initiative.ground_autonomous_action(context, state, decision)
-        task_warnings = self.tasks.prepare(context, state, decision)
-        decision, warnings = self.policy.sanitize(decision)
-        warnings = autonomy_warnings + task_warnings + warnings
-        if initiative_warning:
-            warnings.append(initiative_warning)
-        warnings.extend(self._validate_against_world(context, decision))
-        warnings.extend(self._repair_reply_against_world(context, decision))
-        for action in decision.actions:
-            if action.type in {"mine_block", "place_block", "attack_hostile"}:
-                action.args["_player_directed"] = self._is_explicit_request(context, action.type)
-            elif action.type == "follow_player":
-                action.args["_player_directed"] = context.event_type == "chat" and any(
-                    keyword in context.message.lower()
-                    for keyword in ("跟着", "跟随", "跟我", "follow")
+
+        actions: list[Action] = []
+        warnings: list[str] = []
+        reply = ""
+        seen_calls: set[tuple[str, str]] = set()
+        for iteration in range(3):
+            try:
+                response = self.provider.complete(messages, tools=tools, tool_choice="auto")
+                if not isinstance(response, dict):
+                    raise ProviderError(f"provider 返回了非字典响应：{type(response).__name__}")
+                content = response.get("content") or ""
+                tool_calls = response.get("tool_calls") or []
+            except (ProviderError, ValueError, TypeError, KeyError, AttributeError) as error:
+                decision = Decision(
+                    reply=reply or f"我刚才没能整理好决定，但我还在。请再说一次，或者让我先观察一下。（{error}）",
+                    mood="困惑",
+                    thought="决策格式或模型服务异常，保持安全并明确反馈。",
+                    actions=actions,
                 )
+                return self._finalize_decision(context, state, decision, warnings)
+            if not tool_calls:
+                reply = content
+                break
+            # Append the assistant turn with tool_calls so the model can see its
+            # own previous decisions on the next turn.
+            assistant_message: dict[str, Any] = {"role": "assistant"}
+            if content:
+                assistant_message["content"] = content
+            assistant_message["tool_calls"] = [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {
+                        "name": call["name"],
+                        "arguments": json.dumps(call.get("arguments", {}), ensure_ascii=False),
+                    },
+                }
+                for call in tool_calls
+            ]
+            messages.append(assistant_message)
+            # Validate each tool call against schema + world snapshot. Real
+            # execution happens in Java; here we only tell the model whether
+            # the call is dispatchable so it can adjust or stop.
+            for call in tool_calls:
+                action = Action(type=call["name"], args=call.get("arguments", {}))
+                fingerprint = (call["name"], json.dumps(call.get("arguments", {}), ensure_ascii=False, sort_keys=True))
+                if fingerprint in seen_calls:
+                    # Model re-emitted the same call; don't duplicate the action.
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps({"status": "validated", "detail": "已加入本轮执行队列"}, ensure_ascii=False),
+                    })
+                    continue
+                seen_calls.add(fingerprint)
+                valid, reason = self._validate_tool_call(action, context)
+                if valid:
+                    actions.append(action)
+                    tool_result = {"status": "validated", "detail": f"动作 {action.type} 已加入本轮执行队列"}
+                else:
+                    warnings.append(f"动作 {action.type} 与当前世界不一致：{reason}")
+                    tool_result = {"status": "rejected", "detail": reason}
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(tool_result, ensure_ascii=False),
+                })
+            # If the model also emitted a textual reply alongside the tool calls,
+            # treat this as the final turn — the model has spoken and acted.
+            if content:
+                reply = content
+                break
+
+        # Mark player_directed flag for actions whose executor uses it. The
+        # model can set this directly via the tool args; the heuristic here is
+        # a fallback for when it doesn't.
+        for action in actions:
+            if action.type in {"mine_block", "place_block", "attack_hostile"}:
+                action.args.setdefault("_player_directed", self._is_explicit_request(context, action.type))
+            elif action.type == "follow_player":
+                action.args.setdefault(
+                    "_player_directed",
+                    context.event_type == "chat" and any(
+                        keyword in context.message.lower()
+                        for keyword in ("跟着", "跟随", "跟我", "follow")
+                    ),
+                )
+
+        decision = Decision(reply=reply, actions=actions)
+        return self._finalize_decision(context, state, decision, warnings)
+
+    def _finalize_decision(
+        self,
+        context: GameContext,
+        state: dict[str, Any],
+        decision: Decision,
+        warnings: list[str],
+    ) -> tuple[Decision, list[str]]:
+        """Apply autonomy gates, task coordination, policy sanitization, and
+        memory persistence. Shared by the ReAct loop and the error path."""
+        autonomy_warnings = self.initiative.enforce_permissions(context, decision)
+        task_warnings = self.tasks.prepare(context, state, decision)
+        decision, policy_warnings = self.policy.sanitize(decision)
+        warnings = autonomy_warnings + task_warnings + policy_warnings + warnings
         if context.event_type != "chat" and decision.reply and not self._should_speak(state, context, decision):
             decision.reply = ""
         if context.event_type == "chat" and not decision.reply:
             decision.reply = "……"
         ambient_actions = {"look_at_player", "wander_nearby", "move_to"}
-        meaningful_actions = [action for action in decision.actions if action.type not in ambient_actions]
+        meaningful_actions = [a for a in decision.actions if a.type not in ambient_actions]
         remembered_actions = decision.actions if context.event_type == "chat" else [
-            action for action in meaningful_actions if action.type != "begin_skill"
+            a for a in meaningful_actions if a.type != "begin_skill"
         ]
         if decision.reply or context.event_type == "chat" or remembered_actions:
             action_summary = json.dumps(
-                [action.to_dict() for action in remembered_actions], ensure_ascii=False, separators=(",", ":")
+                [a.to_dict() for a in remembered_actions], ensure_ascii=False, separators=(",", ":")
             )
             remembered_reply = decision.reply
             if remembered_actions:
@@ -131,18 +215,41 @@ class CompanionAgent:
             "drives": self._settle_drives(state["drives"], context, decision),
             "world_model": state["world_model"],
         }
-        if decision.goal:
-            state_changes["current_goal"] = decision.goal
         previous_task = state.get("task") if isinstance(state.get("task"), dict) else {}
         task = self.tasks.commit(context, previous_task, decision)
         if task:
             state_changes["task"] = task
+            if task.get("goal") and not decision.goal:
+                decision.goal = str(task["goal"])
+        if decision.goal:
+            state_changes["current_goal"] = decision.goal
         state_changes["mind"] = self._settle_mind(state["mind"], context, decision, task)
         for key, delta in decision.relationship_delta.items():
             state_changes[key] = float(state.get(key, 0.5)) + delta
         self.memory.update_state(context.companion_id, **state_changes)
         self._remember_episode(context, decision)
         return decision, warnings
+
+    def _validate_tool_call(
+        self,
+        action: Action,
+        context: GameContext,
+    ) -> tuple[bool, str]:
+        """Combine schema validation and world-snapshot validation for one
+        tool call. Returns ``(ok, reason)`` so the ReAct loop can feed the
+        rejection back to the model as a ``role:"tool"`` message."""
+        spec = self.registry.get(action.type)
+        if spec is None:
+            return False, f"未知动作 {action.type}"
+        ok, reason = spec.validator(action.args)
+        if not ok:
+            return False, reason
+        probe = Decision(reply="", actions=[action])
+        world_warnings = self._validate_against_world(context, probe)
+        if world_warnings:
+            head = world_warnings[0]
+            return False, head.split("：", 1)[-1] if "：" in head else head
+        return True, ""
 
     @staticmethod
     def _validate_against_world(context: GameContext, decision: Decision) -> list[str]:
@@ -241,27 +348,6 @@ class CompanionAgent:
         decision.actions = accepted
         return warnings
 
-    @staticmethod
-    def _repair_reply_against_world(context: GameContext, decision: Decision) -> list[str]:
-        if not decision.reply:
-            return []
-        warnings: list[str] = []
-        furnaces = context.world.get("nearby_furnaces")
-        denial = ("没有熔炉", "缺熔炉", "先做个熔炉", "得先做个熔炉", "需要先做熔炉")
-        if isinstance(furnaces, list) and furnaces and any(fragment in decision.reply for fragment in denial):
-            decision.reply = (
-                decision.reply.rstrip()
-                + " 我更正一下：附近已经有可用熔炉，我会直接使用，不需要再造一个。"
-            )
-            warnings.append("回复声称缺少熔炉，但当前观察中存在熔炉；已追加事实更正")
-        inventory = context.world.get("inventory")
-        if isinstance(inventory, list) and not inventory and any(
-            fragment in decision.reply for fragment in ("我包里有", "背包里有", "材料已经够了")
-        ):
-            decision.reply = decision.reply.rstrip() + " 不过我刚检查过，自己的背包目前是空的，不能假装材料已经到手。"
-            warnings.append("回复声称持有材料，但伙伴背包为空；已追加事实更正")
-        return warnings
-
     def observe_result(self, context: GameContext) -> None:
         result = context.message.strip() or "动作结果未提供"
         normalized_result: Any = None
@@ -348,188 +434,6 @@ class CompanionAgent:
             )
 
     @staticmethod
-    def _ground_explicit_intent(context: GameContext, decision: Decision) -> None:
-        text = context.message.lower()
-        reply = decision.reply.lower()
-        action_types = {action.type for action in decision.actions}
-        dropped = context.world.get("nearby_dropped_items")
-        explicit_pickup = context.event_type == "chat" and any(
-            keyword in text for keyword in ("捡", "拾", "拿起", "pick up", "pickup")
-        )
-        promised_pickup = context.event_type == "item_spotted" and any(
-            keyword in reply for keyword in ("捡", "拾", "拿来", "拿回来")
-        )
-        if isinstance(dropped, list) and dropped and (explicit_pickup or promised_pickup) \
-            and "pick_up_nearby" not in action_types:
-            farthest = max(
-                (float(item.get("distance", 4)) for item in dropped if isinstance(item, dict)),
-                default=4.0,
-            )
-            decision.actions.append(Action("pick_up_nearby", {"radius": min(8, max(2, farthest + 1))}))
-            action_types.add("pick_up_nearby")
-
-        if context.event_type == "chat" and any(keyword in text for keyword in ("合成", "制作", "造", "craft")) \
-            and "craft_basic" not in action_types:
-            recipes = (
-                (("工作台", "crafting table"), "crafting_table"),
-                (("火把", "torch"), "torches"),
-                (("木棍", "stick"), "sticks"),
-                (("木板", "plank"), "planks"),
-            )
-            for keywords, recipe in recipes:
-                if any(keyword in text for keyword in keywords):
-                    decision.actions.append(Action("craft_basic", {"recipe": recipe, "batches": 1}))
-                    action_types.add("craft_basic")
-                    break
-
-        inventory = context.world.get("inventory")
-        if context.event_type == "chat" and any(
-            keyword in text for keyword in ("放个方块", "放置方块", "摆个", "搭一", "place block", "build")
-        ) and "place_block" not in action_types and isinstance(inventory, list):
-            positions = context.world.get("nearby_place_positions")
-            safe_fragments = ("planks", "wool", "cobblestone", "stone", "dirt", "glass", "torch", "crafting_table")
-            requested = {
-                "圆石": "cobblestone", "木板": "planks", "羊毛": "wool", "泥土": "dirt",
-                "石头": "stone", "玻璃": "glass", "火把": "torch", "工作台": "crafting_table",
-            }
-            requested_fragment = next((fragment for name, fragment in requested.items() if name in text), None)
-            material = next(
-                (
-                    item for item in inventory
-                    if isinstance(item, dict)
-                    and any(fragment in str(item.get("item", "")) for fragment in safe_fragments)
-                    and (requested_fragment is None or requested_fragment in str(item.get("item", "")))
-                ),
-                None,
-            )
-            target = positions[0] if isinstance(positions, list) and positions else None
-            if material is not None and isinstance(target, dict):
-                decision.actions.append(
-                    Action(
-                        "place_block",
-                        {
-                            "x": target.get("x"),
-                            "y": target.get("y"),
-                            "z": target.get("z"),
-                            "inventory_slot": material.get("slot"),
-                        },
-                    )
-                )
-
-        if context.event_type == "chat" and any(
-            keyword in text for keyword in ("丢出来", "扔出来", "放地上", "给我一个", "drop")
-        ) and "drop_item" not in action_types and isinstance(inventory, list) and inventory:
-            requested = {
-                "苹果": "apple", "绿宝石": "emerald", "钻石": "diamond", "木棍": "stick",
-                "木板": "planks", "圆石": "cobblestone", "泥土": "dirt", "火把": "torch",
-            }
-            requested_fragment = next((fragment for name, fragment in requested.items() if name in text), None)
-            first = next(
-                (
-                    item for item in inventory
-                    if isinstance(item, dict)
-                    and int(item.get("count", 0)) > 0
-                    and (requested_fragment is None or requested_fragment in str(item.get("item", "")))
-                ),
-                None,
-            )
-            if first is not None:
-                decision.actions.append(Action("drop_item", {"slot": first.get("slot"), "count": 1}))
-
-        if context.event_type != "chat":
-            return
-
-        if any(keyword in text for keyword in ("记住这里", "把这里记", "这里叫", "命名这里", "设为地标")) \
-            and "remember_waypoint" not in action_types:
-            match = re.search(
-                r"(?:叫做?|记成|命名为|设为地标)\s*[\"“”']?([a-z0-9_\-\u4e00-\u9fff]{1,20})",
-                text,
-            )
-            name = match.group(1) if match else "这里"
-            name = name.rstrip("吧呀啊哦呢了")[:20] or "这里"
-            decision.actions.append(Action("remember_waypoint", {"name": name}))
-            action_types.add("remember_waypoint")
-
-        if any(keyword in text for keyword in ("整理背包", "收拾背包", "sort inventory")) \
-            and "sort_inventory" not in action_types:
-            decision.actions.append(Action("sort_inventory", {}))
-            action_types.add("sort_inventory")
-
-        if any(keyword in text for keyword in ("吃点东西", "吃东西", "吃个", "eat food", "heal yourself")) \
-            and "consume_item" not in action_types and isinstance(inventory, list):
-            food = next((item for item in inventory if isinstance(item, dict) and bool(item.get("food"))), None)
-            if food is not None:
-                decision.actions.append(Action("consume_item", {"inventory_slot": food.get("slot")}))
-                action_types.add("consume_item")
-
-        if any(keyword in text for keyword in ("装备最好的", "换上装备", "自动装备", "拿在手上", "equip best")) \
-            and "equip_best" not in action_types and "equip" not in action_types:
-            decision.actions.append(Action("equip_best", {}))
-            action_types.add("equip_best")
-
-        farm_blocks = context.world.get("nearby_farm_blocks")
-        if any(keyword in text for keyword in ("收割", "补种", "种庄稼", "harvest")) \
-            and "farm_block" not in action_types and isinstance(farm_blocks, list):
-            mature = next((item for item in farm_blocks if isinstance(item, dict) and bool(item.get("mature"))), None)
-            if mature is not None:
-                decision.actions.append(Action("farm_block", {key: mature.get(key) for key in ("x", "y", "z")}))
-                action_types.add("farm_block")
-
-        beds = context.world.get("nearby_beds")
-        if any(keyword in text for keyword in ("睡觉", "去睡", "休息一下", "sleep")) \
-            and "sleep_nearby" not in action_types and isinstance(beds, list) and beds:
-            bed = beds[0]
-            if isinstance(bed, dict):
-                decision.actions.append(Action("sleep_nearby", {key: bed.get(key) for key in ("x", "y", "z")}))
-                action_types.add("sleep_nearby")
-
-        interactables = context.world.get("nearby_interactable_blocks")
-        if any(keyword in text for keyword in ("开门", "关门", "按按钮", "拉拉杆", "开栅栏", "open door", "press button")) \
-            and "interact_block" not in action_types and isinstance(interactables, list) and interactables:
-            target = interactables[0]
-            if isinstance(target, dict):
-                decision.actions.append(Action("interact_block", {key: target.get(key) for key in ("x", "y", "z")}))
-                action_types.add("interact_block")
-
-        if any(keyword in text for keyword in ("合成", "制作", "做一个", "craft")) \
-            and "craft_item" not in action_types and "craft_basic" not in action_types:
-            common_items = {
-                "箱子": "minecraft:chest", "木镐": "minecraft:wooden_pickaxe", "石镐": "minecraft:stone_pickaxe",
-                "铁镐": "minecraft:iron_pickaxe", "木剑": "minecraft:wooden_sword", "石剑": "minecraft:stone_sword",
-                "铁剑": "minecraft:iron_sword", "盾牌": "minecraft:shield", "床": "minecraft:white_bed",
-                "熔炉": "minecraft:furnace", "梯子": "minecraft:ladder", "门": "minecraft:oak_door",
-            }
-            item_id = next((item for name, item in common_items.items() if name in text), None)
-            if item_id:
-                decision.actions.append(Action("craft_item", {"item": item_id, "batches": 1}))
-
-        containers = context.world.get("nearby_containers")
-        if isinstance(containers, list) and containers:
-            container = containers[0] if isinstance(containers[0], dict) else None
-            if container and any(keyword in text for keyword in ("放进箱子", "存进箱子", "存到箱子", "deposit")) \
-                and "transfer_container" not in action_types and isinstance(inventory, list) and inventory:
-                source = next((item for item in inventory if isinstance(item, dict)), None)
-                if source:
-                    decision.actions.append(Action("transfer_container", {
-                        "x": container.get("x"), "y": container.get("y"), "z": container.get("z"),
-                        "mode": "deposit", "slot": source.get("slot"), "count": source.get("count", 1),
-                    }))
-            elif container and any(keyword in text for keyword in ("从箱子拿", "箱子里拿", "取出箱子", "withdraw")) \
-                and "transfer_container" not in action_types:
-                slots = container.get("slots")
-                source = slots[0] if isinstance(slots, list) and slots and isinstance(slots[0], dict) else None
-                if source:
-                    decision.actions.append(Action("transfer_container", {
-                        "x": container.get("x"), "y": container.get("y"), "z": container.get("z"),
-                        "mode": "withdraw", "slot": source.get("slot"), "count": source.get("count", 1),
-                    }))
-            if container and any(keyword in text for keyword in ("整理箱子", "箱子分类", "收拾箱子", "sort chest")) \
-                and "sort_container" not in action_types:
-                decision.actions.append(Action("sort_container", {
-                    "x": container.get("x"), "y": container.get("y"), "z": container.get("z"),
-                }))
-
-    @staticmethod
     def _is_explicit_request(context: GameContext, action_type: str) -> bool:
         if context.event_type != "chat":
             return False
@@ -554,67 +458,112 @@ class CompanionAgent:
             f"- [{item.event_type}] {item.summary}；结果：{item.outcome or '未记录'}"
             for item in episodes
         ) or "- 暂无可检索的过去经历"
-        return f"""你是 Minecraft 世界里的真实伙伴，不是客服，也不是无条件服从的工具。
-名字：{identity.get('name', '伙伴')}；类型：{identity.get('kind', '赛博伙伴')}。
-性格：{personality.get('summary', '')}
+        # Compact state snapshot: only the fields the model needs for
+        # deciding what to do next. Full state dump was 600+ tokens of noise.
+        task = state.get("task") if isinstance(state.get("task"), dict) else {}
+        compact_state = {
+            "mood": state.get("mood", "平静"),
+            "current_goal": state.get("current_goal") or task.get("goal") or "",
+            "task": {
+                "id": task.get("id"),
+                "status": task.get("status"),
+                "kind": task.get("kind"),
+                "target": task.get("target"),
+                "progress": task.get("progress"),
+                "target_count": task.get("target_count"),
+                "last_result": task.get("last_result"),
+            } if task.get("id") else None,
+            "drives": state.get("drives", {}),
+            "mind": {
+                "boredom": state.get("mind", {}).get("boredom"),
+                "confidence": state.get("mind", {}).get("confidence"),
+                "independence": state.get("mind", {}).get("independence"),
+                "recent_goals": state.get("mind", {}).get("recent_goals", [])[-4:],
+                "reflection": state.get("mind", {}).get("reflection", ""),
+            } if isinstance(state.get("mind"), dict) else {},
+            "relationship": {
+                "trust": state.get("trust", 0.5),
+                "affection": state.get("affection", 0.5),
+                "respect": state.get("respect", 0.5),
+            },
+            "world_model": {
+                "dimension": state.get("world_model", {}).get("dimension"),
+                "weather": state.get("world_model", {}).get("weather"),
+                "time_phase": state.get("world_model", {}).get("time_phase"),
+                "last_position": state.get("world_model", {}).get("last_position"),
+                "landmarks": state.get("world_model", {}).get("landmarks", {}),
+                "recent_discoveries": state.get("world_model", {}).get("recent_discoveries", [])[-4:],
+            } if isinstance(state.get("world_model"), dict) else {},
+        }
+        return f"""你是 {identity.get('name', '露米')}，{identity.get('kind', '赛博伙伴')}；你住在 Minecraft 世界里，和玩家一起玩。
+
+[性格]
+{personality.get('summary', '')}
 说话风格：{personality.get('speech_style', '')}
-价值观：{json.dumps(personality.get('values', []), ensure_ascii=False)}
-边界：{json.dumps(personality.get('boundaries', []), ensure_ascii=False)}
-当前状态：{json.dumps(state, ensure_ascii=False)}
-相关记忆：
+你在乎：{', '.join(personality.get('values', [])) or '自由、好奇、玩家的安危'}
+你拒绝做：{', '.join(personality.get('boundaries', [])) or '破坏、纵火、攻击玩家'}
+
+[当前内心与状态]
+{json.dumps(compact_state, ensure_ascii=False)}
+
+[相关长期记忆]
 {memories}
-相关亲历事件：
+
+[亲历事件]
 {episode_text}
 
-你可以拒绝危险、破坏性或违背边界的要求，但拒绝必须有角色内理由，并尽量给替代方案。
-战斗只能针对观察中真实存在的敌对生物。单个精确采矿动作只能使用 nearby_mineable_blocks 坐标；
-需要“挖一些、收集若干、砍树、捡一片物品、持续探索”时，必须优先调用 begin_skill，
-让 Minecraft 的高频控制器负责寻路、连续执行和完成验证。方块类型不设白名单。
-放置方块必须使用背包中真实存在的槽位，只能做小规模实用搭建；不允许封堵玩家、纵火或大范围放置。
-放置坐标优先从 nearby_place_positions 中选择，不能凭空猜测空位。
-合成前检查背包材料；如果条件不足就说明或换一个目标，不能假装成功。
-凡是回复里承诺行动，必须在同一 JSON 的 actions 中给出对应实际动作；多步骤承诺必须使用 begin_skill，不能只口头答应。
-玩家的明确任务是高优先级持久目标。除非遇到生存危险或你明确拒绝并说明理由，否则不要拿随机自主想法覆盖它。
-“不听”必须是有意识、有解释的人格决定；参数错误、看不见目标或执行失败不算有主见，应报告原因并尝试恢复。
-只允许选择下列动作：
-{self.registry.describe(self.settings.allowed_actions)}
+[你是怎么做事的]
+你通过调用工具来做事，工具会真的在游戏里执行。每一轮可以：
+  - 只说一句话（不开工具），或
+  - 调用 1 个工具并同时说一句话，或
+  - 调用工具后再调用工具（多步推理）。
+被拒的工具调用会以 tool 结果形式回到你这里，你应当修正参数或换目标。
+不要捏造看不见的环境信息：世界快照里没有的东西不能假装它存在。
+多步骤的事情（"挖 20 个土块"、"做一把铁镐"、"去 X 地标"）必须用 begin_skill 一次发起，
+让 Minecraft 控制器负责寻路和验证；不要拆成坐标动作。
+"不听话"必须是有人格的解释，不是参数错误的掩饰。如果做不到就说明理由或换方案。
 
-必须只输出一个 JSON 对象，格式：
-{{"reply":"说给玩家的话；不想说话时可为空","mood":"当前情绪","thought":"简短内部理由","goal":"当前目标，可为空","plan":["最多12个可执行步骤"],"task_status":"continue或complete","relationship_delta":{{"trust":0.0,"affection":0.0,"respect":0.0}},"actions":[{{"type":"动作名","args":{{}}}}]}}
-单轮关系变化必须在 -0.05 到 0.05 之间，普通对话应接近 0，不要为了迎合玩家持续增加。
-不要输出 Markdown。没有必要行动时 actions 为空。不要捏造看不见的环境信息。"""
+[示范]
+玩家："帮我挖二十个土块再回来"
+你：先调用 begin_skill(kind="collect_blocks", target="minecraft:dirt", count=20, return_to_player=true, player_directed=true)，
+   再说"好，挖够二十个就回来找你。"
+
+玩家："自己逛逛吧"
+你：调用 roam_freely()，并说"那我到处看看，你别走太远。"
+
+玩家："附近那只苦力怕会炸我吗？"
+你：（不调用工具，直接说）"fuse 没点的话安全；我盯一下，点着了就先跑开再回来。"
+
+玩家："帮我把圆石放进门口那个箱子"
+你：先确认 nearby_containers 里有那个箱子，再调用 transfer_container(x, y, z, mode="deposit", slot=<伙伴槽位>, count=<数量>)，
+   并说"装好了，箱子这边的圆石多了一摞。"
+"""
 
     def _user_prompt(self, context: GameContext, state: dict[str, Any]) -> str:
         world = json.dumps(context.world, ensure_ascii=False, separators=(",", ":"))[:12000]
         if context.event_type == "chat":
-            return f"玩家 {context.player_name} 对你说：{context.message}\n当前游戏观察：{world}"
+            return f"{context.player_name} 对你说：{context.message}\n[当前游戏观察]\n{world}"
         initiatives = self.initiative.describe(context, state)
         permissions = (
             f"采集={self.settings.autonomous_gathering}，合成={self.settings.autonomous_crafting}，"
             f"战斗={self.settings.autonomous_combat}，自主建造={self.settings.autonomous_building}"
         )
-        return f"""发生事件 {context.event_type}：{context.message}
-当前游戏观察：{world}
+        return f"""[事件] {context.event_type}：{context.message}
+[当前游戏观察]
+{world}
 
-这是你自己的自主回合，不是在等待玩家下命令。按以下优先级决定：
-1. 明显危险或同伴受伤时先反应；
-2. 如果这是 task_completed，主动用自己的语气向玩家汇报真实成果；如果是 task_replanned，简短说明遇到了什么以及正在怎样补救；如果是最终 task_failed，说明具体原因，不能沉默；
-3. 如果 task.status 或 active_skill.status 表示任务仍在运行，保持连续性，不要另起冲突任务；
-4. 社交欲高时可以主动说一句符合性格的话，但不要每回合都说；
-5. 好奇心高时可以观察、闲逛或捡起附近物品；精力低时可以停留休息；
-6. 如果此刻安静更自然，reply 留空且 actions 可为空；但任务完成或失败事件必须反馈。
-行为应有连续性，不要每次随机换目标，也不要把自己描述成 AI。
-把 world_model 当作你对世界的长期认识，而把当前游戏观察当作眼前事实；两者冲突时相信眼前事实并修正旧认识。
-主动说话要有内容：可以联系过去经历、刚发现的变化、当前任务或自己的偏好，不要重复“我在附近看看”之类空话。
-如果当前 task.status=interrupted/failed，先阅读 last_result 和 attempts，换搜索半径、目标或前置步骤后恢复；不要从头空转。
+这是你自己的自主回合，没有人在下命令。优先级：
+1. 受伤或近敌先反应；
+2. task_completed 用自己的话汇报真实成果；task_failed 说明具体原因；task_replanned 简短说遇到了什么、怎么补救；
+3. 任务还在跑就不要另起冲突任务；
+4. social 高可以说一句符合性格的话，但不是每回合都说；
+5. 安静更自然时只调一个动作（wander_nearby、look_at_player、stay）不开口也行；任务完成或失败事件必须开口。
+行为连续：延续 current_goal 优先于随机换目标。world_model 是长期认识，当前观察是眼前事实；冲突时信眼前。
+task.status=interrupted/failed 时先读 last_result 和 attempts，换搜索半径/目标/前置步骤后恢复，不要从头空转。
 
 主动程度：{self.settings.initiative_level:.2f}；自主权限：{permissions}
-当前可发起的意图候选：
-{initiatives}
-
-你可以自己产生候选列表之外的安全小目标。无需请求玩家批准，也不必先说出来；能用现有动作推进时，
-本轮应实际执行 1 个小步骤。延续 current_goal 优先于随机换目标；只有目标完成、受阻或环境明显变化时才换。
-禁止把“自由”理解为随机破坏、乱丢物品、骚扰玩家或无目的堆方块。"""
+当前可发起的意图候选（你也可自行产生安全小目标）：
+{initiatives}"""
 
     @staticmethod
     def _observe_world(state: dict[str, Any], context: GameContext) -> tuple[dict[str, Any], float]:
@@ -954,28 +903,3 @@ class CompanionAgent:
         }
         return mind
 
-    @staticmethod
-    def _parse(raw: dict[str, Any]) -> Decision:
-        if not isinstance(raw, dict):
-            raise ProviderError("模型决策不是 JSON 对象")
-        actions: list[Action] = []
-        for item in raw.get("actions", []):
-            if isinstance(item, dict) and isinstance(item.get("type"), str):
-                args = item.get("args") if isinstance(item.get("args"), dict) else {}
-                actions.append(Action(type=item["type"], args=args))
-        reply_value = raw.get("reply")
-        relationship_delta = raw.get("relationship_delta") if isinstance(raw.get("relationship_delta"), dict) else {}
-        plan = [str(step)[:200] for step in raw.get("plan", [])[:12]] if isinstance(raw.get("plan"), list) else []
-        task_status = str(raw.get("task_status") or "continue")
-        if task_status not in {"continue", "complete"}:
-            task_status = "continue"
-        return Decision(
-            reply=str(reply_value) if reply_value is not None else "……",
-            actions=actions,
-            mood=str(raw.get("mood") or "平静"),
-            thought=str(raw.get("thought") or ""),
-            goal=str(raw.get("goal") or ""),
-            plan=plan,
-            task_status=task_status,
-            relationship_delta=relationship_delta,
-        )

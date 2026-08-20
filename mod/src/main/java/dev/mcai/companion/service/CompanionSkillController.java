@@ -737,7 +737,25 @@ public final class CompanionSkillController {
         }
         String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString().toLowerCase(Locale.ROOT);
         String normalized = target.toLowerCase(Locale.ROOT).replace("#", "");
-        return id.equals(normalized) || id.endsWith(":" + normalized) || id.contains(normalized);
+        // Exact match or namespace-suffix match. Substring match is intentionally
+        // avoided so `iron` no longer matches `iron_bars` / `iron_block`.
+        if (id.equals(normalized) || id.endsWith(":" + normalized)) {
+            return true;
+        }
+        // A small allowlist of semantic aliases: target=iron_ore should also
+        // match deepslate_ore variants, and target=_log should match any log.
+        if (normalized.endsWith("_ore") && id.endsWith("_ore")) {
+            String oreFamily = normalized.substring(0, normalized.length() - 4);
+            return id.equals(oreFamily + "_ore") || id.equals(oreFamily + "_deepslate_ore")
+                || id.endsWith(":" + oreFamily + "_ore") || id.endsWith(":" + oreFamily + "_deepslate_ore");
+        }
+        if (normalized.equals("_log") || normalized.equals("log")) {
+            return id.endsWith("_log") && !id.contains("stripped");
+        }
+        if (normalized.equals("coal_ore")) {
+            return id.equals("minecraft:coal_ore") || id.equals("minecraft:deepslate_coal_ore");
+        }
+        return false;
     }
 
     private static boolean itemMatches(ItemStack stack, String target) {
@@ -746,7 +764,24 @@ public final class CompanionSkillController {
         }
         String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().toLowerCase(Locale.ROOT);
         String normalized = target.toLowerCase(Locale.ROOT).replace("#", "");
-        return id.equals(normalized) || id.endsWith(":" + normalized) || id.contains(normalized);
+        if (id.equals(normalized) || id.endsWith(":" + normalized)) {
+            return true;
+        }
+        // Same ore-family alias as block matching, plus raw_ore → ingot chain.
+        if (normalized.endsWith("_ore") && id.endsWith("_ore")) {
+            String oreFamily = normalized.substring(0, normalized.length() - 4);
+            return id.equals(oreFamily + "_ore") || id.equals(oreFamily + "_deepslate_ore")
+                || id.endsWith(":" + oreFamily + "_ore") || id.endsWith(":" + oreFamily + "_deepslate_ore");
+        }
+        if (normalized.equals("iron")) {
+            return id.equals("minecraft:iron_ingot") || id.equals("minecraft:raw_iron")
+                || id.equals("minecraft:iron_ore") || id.equals("minecraft:deepslate_iron_ore");
+        }
+        if (normalized.equals("gold")) {
+            return id.equals("minecraft:gold_ingot") || id.equals("minecraft:raw_gold")
+                || id.equals("minecraft:gold_ore") || id.equals("minecraft:deepslate_gold_ore");
+        }
+        return false;
     }
 
     private static int findInventorySlot(

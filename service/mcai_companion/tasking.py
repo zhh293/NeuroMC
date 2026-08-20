@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -20,32 +19,6 @@ class TaskCoordinator:
     durable task identity and never treats "started moving" as completion.
     """
 
-    _TARGET_ALIASES: tuple[tuple[tuple[str, ...], str], ...] = (
-        (("泥土", "土块", "挖土", "dirt"), "minecraft:dirt"),
-        (("草方块", "grass block"), "minecraft:grass_block"),
-        (("圆石", "cobblestone"), "minecraft:cobblestone"),
-        (("石头", "stone"), "minecraft:stone"),
-        (("深板岩", "deepslate"), "deepslate"),
-        (("原木", "木头", "木材", "树木", "砍树", "log", "wood"), "_log"),
-        (("煤矿", "煤炭", "coal"), "coal_ore"),
-        (("铁矿", "铁锭", "iron"), "iron_ore"),
-        (("铜矿", "铜", "copper"), "copper_ore"),
-        (("金矿", "黄金", "gold"), "gold_ore"),
-        (("钻石", "diamond"), "diamond_ore"),
-        (("红石", "redstone"), "redstone_ore"),
-        (("青金石", "lapis"), "lapis_ore"),
-        (("绿宝石", "emerald"), "emerald_ore"),
-        (("沙子", "sand"), "minecraft:sand"),
-        (("砂砾", "gravel"), "minecraft:gravel"),
-        (("黏土", "粘土", "clay"), "minecraft:clay"),
-    )
-
-    _COMMAND_CUES = (
-        "帮我", "给我", "替我", "去", "赶紧", "麻烦", "弄", "搞", "开始",
-        "挖", "采集", "收集", "砍", "捡", "拿回来", "带回来", "回家", "回基地", "跟着", "跟随", "保护",
-        "合成", "制作", "建造", "搭建", "收割", "种植", "存进", "放进箱子", "熔炼", "烧炼",
-        "follow", "collect", "mine", "dig", "craft", "build", "farm", "store", "smelt",
-    )
     _STOP_CUES = (
         "停下", "停下任务", "停止任务", "取消任务", "别做了", "别挖", "别采", "别捡", "别跟着我", "别跟了", "不用弄了", "算了",
         "cancel task", "stop task",
@@ -75,8 +48,11 @@ class TaskCoordinator:
             decision.task_status = "complete"
             return warnings
 
+        # Player-issued craft requests expand into prerequisite sub-tasks here so
+        # the LLM only needs to express the high-level goal ("craft iron_pickaxe")
+        # and the coordinator owns the dependency chain.
         if context.event_type == "chat":
-            self._upgrade_player_request(context, decision)
+            self._expand_craft_project(context, decision)
         elif active.get("status") == "queued" and self._is_resumable(active):
             decision.actions = [
                 action for action in decision.actions
@@ -378,137 +354,46 @@ class TaskCoordinator:
             return [current]
         return []
 
-    def _upgrade_player_request(self, context: GameContext, decision: Decision) -> None:
-        text = context.message.lower().strip()
-        if not self._looks_like_command(text):
-            return
-        action_types = {item.type for item in decision.actions}
-        craft_request = any(word in text for word in ("合成", "制作", "做一个", "craft"))
-        smelt_request = any(word in text for word in ("熔炼", "烧炼", "烧铁", "smelt"))
-        waypoints = context.world.get("waypoints")
-        if isinstance(waypoints, dict):
-            requested_waypoint = next(
-                (
-                    (str(name), position) for name, position in waypoints.items()
-                    if str(name).lower() in text and isinstance(position, dict)
-                ),
-                None,
-            )
-            if requested_waypoint is None and any(word in text for word in ("回家", "回基地", "go home")):
-                requested_waypoint = next(
-                    (
-                        (str(name), position) for name, position in waypoints.items()
-                        if str(name).lower() in {"home", "家", "老家", "base", "基地"}
-                        and isinstance(position, dict)
-                    ),
-                    None,
-                )
-            if requested_waypoint is not None:
-                name, position = requested_waypoint
-                if all(isinstance(position.get(axis), (int, float)) for axis in ("x", "y", "z")):
-                    self._replace_with_skill(decision, {
-                        "kind": "travel", "target": name, "count": 1, "radius": 4,
-                        "x": position["x"], "y": position["y"], "z": position["z"],
-                        "return_to_player": False, "player_directed": True,
-                    }, {"go_to_waypoint", "move_to", "explore_route"})
-                    return
-        if smelt_request or ("use_furnace" in action_types and not craft_request):
-            self._replace_with_skill(decision, {
-                "kind": "smelt", "target": self.extract_smelt_target(text),
-                "count": self.extract_count(text, default=8), "radius": 24,
-                "return_to_player": False, "player_directed": True,
-            }, {"use_furnace"})
-            return
+    def _expand_craft_project(self, context: GameContext, decision: Decision) -> None:
+        """Expand a high-level ``begin_skill(kind=craft, target=<item>)`` into
+        its prerequisite chain.
 
-        if any(word in text for word in ("建造", "搭建", "盖一个", "搭一个", "build")):
-            blueprint = next((value for name, value in {
-                "庇护所": "shelter", "小屋": "shelter", "墙": "wall",
-                "地板": "floor", "标记": "marker", "路标": "marker",
-            }.items() if name in text), "shelter")
-            self._replace_with_skill(decision, {
-                "kind": "build", "target": blueprint,
-                "count": self.extract_count(text, default=3), "radius": 12,
-                "return_to_player": False, "player_directed": True,
-            }, {"place_block", "build_blueprint"})
+        The LLM expresses the player-facing goal ("craft iron_pickaxe") and the
+        coordinator owns the dependency chain (collect logs -> craft planks ->
+        craft sticks -> ... -> craft iron_pickaxe). The first sub-skill becomes
+        the immediate action; the rest go into ``_project_queue`` and are
+        promoted one at a time as each completes.
+        """
+        skill_action = next((a for a in decision.actions if a.type == "begin_skill"), None)
+        if skill_action is None or skill_action.args.get("kind") != "craft":
             return
-
-        if craft_request or action_types & {"craft_basic", "craft_item"}:
-            target = self.extract_craft_target(text, decision)
-            requested_count = self.extract_count(text, default=1)
-            project = self._craft_project(target, requested_count, context.world)
-            first = dict(project[0])
-            first["_project_queue"] = [dict(item) for item in project[1:]]
-            self._replace_with_skill(decision, first, {"craft_basic", "craft_item"})
-            if len(project) > 1:
-                decision.goal = f"完成制作项目：{requested_count} 批 {target}"
-                decision.plan = [self.describe_skill(item) for item in project]
+        target = str(skill_action.args.get("target", "")).lower()
+        # Planks, sticks, torches, crafting_table are atomic enough that the
+        # model can emit them directly without a prerequisite chain.
+        if not target.startswith("minecraft:") or target in {
+            "minecraft:oak_planks", "minecraft:stick", "minecraft:crafting_table",
+            "minecraft:torch",
+        }:
             return
-
-        if any(word in text for word in ("收割", "补种", "种庄稼", "照料农田", "harvest", "farm")):
-            self._replace_with_skill(decision, {
-                "kind": "farm", "target": "mature_crops",
-                "count": self.extract_count(text, default=16), "radius": 20,
-                "return_to_player": False, "player_directed": True,
-            }, {"farm_block"})
+        count = max(1, int(skill_action.args.get("count", 1) or 1))
+        project = self._craft_project(target, count, context.world)
+        if len(project) <= 1:
             return
-
-        if any(word in text for word in ("放进箱子", "存进箱子", "存到箱子", "整理物资", "deposit", "store")):
-            self._replace_with_skill(decision, {
-                "kind": "store", "target": self.extract_item_target(text),
-                "count": self.extract_count(text, default=64), "radius": 20,
-                "return_to_player": False, "player_directed": True,
-            }, {"transfer_container", "sort_container"})
-            return
-
-        if any(word in text for word in ("跟着我", "跟随我", "跟我走", "follow me")):
-            self._replace_with_skill(decision, {
-                "kind": "follow", "target": "player", "count": 1, "radius": 24,
-                "return_to_player": False, "player_directed": True,
-            }, {"follow_player"})
-            return
-
-        if any(word in text for word in ("保护我", "守着我", "警戒", "guard me")):
-            self._replace_with_skill(decision, {
-                "kind": "guard", "target": "hostile", "count": 1, "radius": 16,
-                "return_to_player": False, "player_directed": True,
-            }, {"attack_hostile", "follow_player"})
-            return
-
-        explicit_mining = any(word in text for word in ("挖", "采集", "收集", "砍", "mine", "dig", "collect"))
-        model_mining = "mine_block" in action_types
-        if (explicit_mining or model_mining) and "begin_skill" not in action_types:
-            target = self.extract_target(text, context.world)
-            count = self.extract_count(text, default=16)
-            decision.actions = [item for item in decision.actions if item.type != "mine_block"]
-            decision.actions.append(Action("begin_skill", {
-                "kind": "collect_blocks",
-                "target": target,
-                "count": count,
-                "radius": 24,
-                "return_to_player": any(word in text for word in ("回来", "拿回来", "带回来", "给我")),
-                "player_directed": True,
-            }))
-            decision.goal = decision.goal if decision.goal and decision.goal != "处理当前请求" else f"为玩家收集 {count} 个 {target}"
-            decision.plan = ["寻找目标方块", "自主寻路并连续采集", "捡起掉落物", "验证收集数量"]
-            return
-
-        explicit_pickup = any(word in text for word in ("捡", "拾取", "捡起来", "捡回来", "pick up", "pickup"))
-        if explicit_pickup and "begin_skill" not in action_types:
-            observed = context.world.get("nearby_dropped_items")
-            observed_count = sum(
-                max(1, int(item.get("count", 1) or 1))
-                for item in observed
-                if isinstance(item, dict)
-            ) if isinstance(observed, list) else 1
-            decision.actions = [item for item in decision.actions if item.type != "pick_up_nearby"]
-            decision.actions.append(Action("begin_skill", {
-                "kind": "collect_drops",
-                "target": self.extract_item_target(text),
-                "count": self.extract_count(text, default=max(1, observed_count)),
-                "radius": 24,
-                "return_to_player": any(word in text for word in ("回来", "给我", "拿回来")),
-                "player_directed": True,
-            }))
+        first = dict(project[0])
+        queue = [dict(item) for item in project[1:] if isinstance(item, dict)]
+        skill_action.args.update({
+            "kind": str(first.get("kind", "craft")),
+            "target": str(first.get("target", target)),
+            "count": max(1, int(first.get("count", 1) or 1)),
+            "radius": max(2.0, min(48.0, float(first.get("radius", 16) or 16))),
+            "return_to_player": bool(first.get("return_to_player", False)),
+            "player_directed": True,
+            "_project_queue": queue,
+        })
+        if not decision.goal:
+            decision.goal = f"完成制作项目：{count} 批 {target}"
+        if not decision.plan:
+            decision.plan = [self.describe_skill(item) for item in project]
 
     def _normalize_skill(self, action: Action, player_directed: bool) -> None:
         args = action.args
@@ -518,51 +403,6 @@ class TaskCoordinator:
         args["radius"] = min(48.0, max(2.0, float(args.get("radius", 24) or 24)))
         args["return_to_player"] = bool(args.get("return_to_player", False))
         args["player_directed"] = bool(args.get("player_directed", player_directed))
-
-    def _replace_with_skill(
-        self,
-        decision: Decision,
-        args: dict[str, Any],
-        replaced_actions: set[str],
-    ) -> None:
-        conflicting = {
-            "begin_skill", "mine_block", "pick_up_nearby", "move_to", "wander_nearby",
-            "follow_player", "attack_hostile", "place_block", "build_blueprint",
-            "craft_basic", "craft_item", "farm_block", "transfer_container",
-            "sort_container", "use_furnace", "go_to_waypoint", "explore_route",
-        }
-        decision.actions = [
-            item for item in decision.actions
-            if item.type not in replaced_actions and item.type not in conflicting
-        ]
-        action = Action("begin_skill", args)
-        decision.actions.append(action)
-        decision.goal = self.describe_skill(args)
-        decision.plan = self.plan_for(args)
-
-    @staticmethod
-    def extract_craft_target(text: str, decision: Decision) -> str:
-        aliases = {
-            "工作台": "minecraft:crafting_table", "火把": "minecraft:torch",
-            "木棍": "minecraft:stick", "木板": "minecraft:oak_planks", "箱子": "minecraft:chest",
-            "木镐": "minecraft:wooden_pickaxe", "石镐": "minecraft:stone_pickaxe",
-            "铁镐": "minecraft:iron_pickaxe", "木剑": "minecraft:wooden_sword",
-            "石剑": "minecraft:stone_sword", "铁剑": "minecraft:iron_sword",
-            "盾牌": "minecraft:shield", "床": "minecraft:white_bed",
-            "熔炉": "minecraft:furnace", "梯子": "minecraft:ladder", "门": "minecraft:oak_door",
-        }
-        found = next((target for name, target in aliases.items() if name in text), None)
-        if found:
-            return found
-        for action in decision.actions:
-            if action.type == "craft_item" and action.args.get("item"):
-                return str(action.args["item"])
-            if action.type == "craft_basic" and action.args.get("recipe"):
-                return {
-                    "torches": "minecraft:torch", "crafting_table": "minecraft:crafting_table",
-                    "sticks": "minecraft:stick", "planks": "minecraft:oak_planks",
-                }.get(str(action.args["recipe"]), str(action.args["recipe"]))
-        return "minecraft:crafting_table"
 
     @classmethod
     def _craft_project(
@@ -739,76 +579,11 @@ class TaskCoordinator:
         return steps
 
     @staticmethod
-    def extract_smelt_target(text: str) -> str:
-        aliases = {
-            "铁矿": "iron", "生铁": "raw_iron", "金矿": "gold", "生金": "raw_gold",
-            "铜矿": "copper", "生铜": "raw_copper", "沙子": "minecraft:sand",
-            "原木": "_log", "木头": "_log", "食物": "raw_",
-        }
-        return next((target for name, target in aliases.items() if name in text), "*")
-
-    @staticmethod
     def _is_resumable(task: dict[str, Any]) -> bool:
         return bool(task.get("id")) and str(task.get("kind", "")) in {
             "collect_blocks", "collect_drops", "explore", "travel", "follow", "guard",
             "craft", "smelt", "place", "build", "farm", "store",
         }
-
-    def extract_target(self, text: str, world: dict[str, Any]) -> str:
-        for aliases, target in self._TARGET_ALIASES:
-            if any(alias in text for alias in aliases):
-                return target
-        match = re.search(r"(?:minecraft:)?[a-z0-9_./-]+", text)
-        if match and any(char.isascii() and char.isalpha() for char in match.group(0)):
-            return match.group(0)
-        mineable = world.get("nearby_mineable_blocks")
-        if isinstance(mineable, list):
-            first = next((item for item in mineable if isinstance(item, dict) and item.get("block")), None)
-            if first:
-                return str(first["block"])
-        return "*"
-
-    @staticmethod
-    def extract_item_target(text: str) -> str:
-        aliases = {
-            "绿宝石": "minecraft:emerald", "钻石": "minecraft:diamond", "木头": "_log",
-            "泥土": "minecraft:dirt", "土块": "minecraft:dirt", "圆石": "minecraft:cobblestone",
-        }
-        return next((target for name, target in aliases.items() if name in text), "*")
-
-    @classmethod
-    def extract_count(cls, text: str, default: int) -> int:
-        digits = re.search(r"(?<![a-z0-9_])(\d{1,3})(?:\s*个|\s*块|\s*组)?", text)
-        if digits:
-            return min(256, max(1, int(digits.group(1))))
-        chinese = re.search(r"([一二两三四五六七八九十百]{1,4})(?:个|块|组)", text)
-        if chinese:
-            return min(256, max(1, cls._parse_chinese_number(chinese.group(1))))
-        return default
-
-    @staticmethod
-    def _parse_chinese_number(value: str) -> int:
-        numbers = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-        if value == "十":
-            return 10
-        if value == "百":
-            return 100
-        if "百" in value:
-            left, right = value.split("百", 1)
-            base = numbers.get(left, 1) * 100
-            return base + TaskCoordinator._parse_chinese_number(right) if right else base
-        if "十" in value:
-            left, right = value.split("十", 1)
-            return numbers.get(left, 1) * 10 + numbers.get(right, 0)
-        return numbers.get(value, 1)
-
-    @classmethod
-    def _looks_like_command(cls, text: str) -> bool:
-        if not cls._contains(text, cls._COMMAND_CUES):
-            return False
-        question_markers = ("吗", "么", "是不是", "会不会", "喜欢", "为什么", "怎么")
-        command_markers = ("帮我", "给我", "替我", "去", "请", "赶紧", "开始")
-        return not any(marker in text for marker in question_markers) or any(marker in text for marker in command_markers)
 
     @staticmethod
     def _contains(text: str, options: tuple[str, ...]) -> bool:

@@ -124,11 +124,11 @@ public final class CompanionActionExecutor {
                 boolean playerDirected = args.has("_player_directed") && args.get("_player_directed").getAsBoolean();
                 if (playerDirected) {
                     companion.follow(player);
-                    yield ActionOutcome.ok(type, "按玩家要求持续跟随", true, true);
+                    yield ActionOutcome.pending(type, "按玩家要求开始持续跟随", true, true);
                 }
                 companion.roamFreely();
                 companion.getNavigation().moveTo(player, 1.1D);
-                yield ActionOutcome.ok(type, "暂时靠近玩家，但不锁定为持续跟随", true, true);
+                yield ActionOutcome.pending(type, "暂时靠近玩家，但不锁定为持续跟随", true, true);
             }
             case "stay" -> {
                 companion.stay();
@@ -139,14 +139,17 @@ public final class CompanionActionExecutor {
                 yield ActionOutcome.ok(type, "切换为自由活动", true, true);
             }
             case "move_to" -> {
-                companion.getNavigation().moveTo(
-                    args.get("x").getAsDouble(), args.get("y").getAsDouble(), args.get("z").getAsDouble(), 1.0D
-                );
-                yield ActionOutcome.ok(type, "开始移动", false, false);
+                double tx = args.get("x").getAsDouble();
+                double ty = args.get("y").getAsDouble();
+                double tz = args.get("z").getAsDouble();
+                companion.getNavigation().moveTo(tx, ty, tz, 1.0D);
+                PendingActionTracker.trackMoveTo(companion, tx, ty, tz);
+                yield ActionOutcome.pending(type, "开始移动", false, false);
             }
             case "look_at_player" -> {
                 companion.getLookControl().setLookAt(player, 30.0F, 30.0F);
-                yield ActionOutcome.ok(type, "看向玩家", false, false);
+                PendingActionTracker.trackLookAt(companion);
+                yield ActionOutcome.pending(type, "看向玩家", false, false);
             }
             case "pick_up_nearby" -> pickUpNearby(
                 companion, args.has("radius") ? args.get("radius").getAsDouble() : 4.0D
@@ -156,7 +159,8 @@ public final class CompanionActionExecutor {
             case "unequip" -> unequip(companion, args);
             case "wander_nearby" -> {
                 wanderNearby(companion, args);
-                yield ActionOutcome.ok(type, "开始在附近闲逛", false, false);
+                PendingActionTracker.trackWanderNearby(companion);
+                yield ActionOutcome.pending(type, "开始在附近闲逛", false, false);
             }
             case "attack_hostile" -> attackHostile(companion, args);
             case "mine_block" -> mineBlock(companion, args, player);
@@ -165,7 +169,7 @@ public final class CompanionActionExecutor {
             case "begin_skill" -> {
                 CompanionSkillController.StartResult result = CompanionSkillController.begin(companion, player, args);
                 yield result.success()
-                    ? ActionOutcome.ok(type, result.detail(), true, false)
+                    ? ActionOutcome.pending(type, result.detail(), true, false)
                     : ActionOutcome.failed(type, result.detail(), true);
             }
             case "cancel_skill" -> {
@@ -180,7 +184,14 @@ public final class CompanionActionExecutor {
                 AdvancedActions.Result advanced = AdvancedActions.execute(type, args, companion, player);
                 yield advanced == null
                     ? ActionOutcome.failed(type, "未知动作", true)
-                    : new ActionOutcome(type, advanced.success(), advanced.detail(), true, true);
+                    : new ActionOutcome(
+                        type,
+                        advanced.success(),
+                        advanced.success() ? "completed" : "failed",
+                        advanced.detail(),
+                        true,
+                        true
+                    );
             }
         };
     }
@@ -274,7 +285,8 @@ public final class CompanionActionExecutor {
             return ActionOutcome.failed("attack_hostile", "附近没有可攻击的敌怪", true);
         }
         companion.setTarget(target);
-        return ActionOutcome.ok("attack_hostile", "开始攻击 " + target.getName().getString(), true, true);
+        PendingActionTracker.trackAttack(companion, target);
+        return ActionOutcome.pending("attack_hostile", "开始攻击 " + target.getName().getString(), true, true);
     }
 
     private static ActionOutcome mineBlock(CompanionEntity companion, JsonObject args, ServerPlayer player) {
@@ -294,7 +306,8 @@ public final class CompanionActionExecutor {
             return ActionOutcome.failed("mine_block", "目标为空气或不可破坏方块", true);
         }
         companion.startMining(target, playerDirected);
-        return ActionOutcome.ok(
+        PendingActionTracker.trackMine(companion, target);
+        return ActionOutcome.pending(
             "mine_block",
             "开始采集 " + state.getBlock().getName().getString() + " @ " + target.toShortString(),
             true,
@@ -468,22 +481,28 @@ public final class CompanionActionExecutor {
     private record ActionOutcome(
         String type,
         boolean success,
+        String status,
         String detail,
         boolean visible,
         boolean reportable
     ) {
         static ActionOutcome ok(String type, String detail, boolean visible, boolean reportable) {
-            return new ActionOutcome(type, true, detail, visible, reportable);
+            return new ActionOutcome(type, true, "completed", detail, visible, reportable);
+        }
+
+        static ActionOutcome pending(String type, String detail, boolean visible, boolean reportable) {
+            return new ActionOutcome(type, true, "pending", detail, visible, reportable);
         }
 
         static ActionOutcome failed(String type, String detail, boolean visible) {
-            return new ActionOutcome(type, false, detail, visible, true);
+            return new ActionOutcome(type, false, "failed", detail, visible, true);
         }
 
         JsonObject toJson() {
             JsonObject json = new JsonObject();
             json.addProperty("type", type);
             json.addProperty("success", success);
+            json.addProperty("status", status);
             json.addProperty("detail", detail);
             return json;
         }
