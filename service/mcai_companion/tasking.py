@@ -53,7 +53,11 @@ class TaskCoordinator:
         # and the coordinator owns the dependency chain.
         if context.event_type == "chat":
             self._expand_craft_project(context, decision)
-        elif active.get("status") == "queued" and self._is_resumable(active):
+        # Suppress the LLM re-emitting a skill whose kind+target just finished
+        # within the last minute. Without this guard, an autonomy_tick after
+        # "挖二十个土块" completes would re-mine dirt forever.
+        self._suppress_recently_completed_repeat(active, decision, warnings, context)
+        if active.get("status") == "queued" and self._is_resumable(active):
             decision.actions = [
                 action for action in decision.actions
                 if action.type not in {
@@ -354,16 +358,59 @@ class TaskCoordinator:
             return [current]
         return []
 
-    def _expand_craft_project(self, context: GameContext, decision: Decision) -> None:
-        """Expand a high-level ``begin_skill(kind=craft, target=<item>)`` into
-        its prerequisite chain.
+    @staticmethod
+    def _suppress_recently_completed_repeat(
+        active: dict[str, Any],
+        decision: Decision,
+        warnings: list[str],
+        context: GameContext,
+    ) -> None:
+        """If the model emits a ``begin_skill`` with the same kind+target as a
+        task that just completed within 60 seconds (and the user did NOT just
+        ask for it again), strip it out. This stops the "挖二十个泥土" loop
+        where every autonomy_tick re-emits the same skill after completion.
 
-        The LLM expresses the player-facing goal ("craft iron_pickaxe") and the
-        coordinator owns the dependency chain (collect logs -> craft planks ->
-        craft sticks -> ... -> craft iron_pickaxe). The first sub-skill becomes
-        the immediate action; the rest go into ``_project_queue`` and are
-        promoted one at a time as each completes.
+        Player chat requests with matching keywords bypass the guard — the
+        user explicitly asking again overrides the cooldown.
         """
+        if active.get("status") not in {"completed", "cancelled", "failed", "interrupted"}:
+            return
+        previous_kind = str(active.get("kind") or "").lower()
+        previous_target = str(active.get("target") or "").lower()
+        if not previous_kind:
+            return
+        updated_at = str(active.get("updated_at") or "")
+        try:
+            from datetime import UTC, datetime
+            then = datetime.fromisoformat(updated_at)
+            if then.tzinfo is None:
+                then = then.replace(tzinfo=UTC)
+            elapsed = (datetime.now(UTC) - then).total_seconds()
+        except (TypeError, ValueError):
+            return
+        if elapsed > 60.0:
+            return
+        # Player explicitly asked for the same thing again → honor it.
+        text = context.message.lower()
+        if context.event_type == "chat" and any(
+            cue in text for cue in ("再来", "再做", "继续", "再挖", "再捡", "again", "more")
+        ):
+            return
+        kept: list[Action] = []
+        for action in decision.actions:
+            if action.type == "begin_skill":
+                kind = str(action.args.get("kind", "")).lower()
+                target = str(action.args.get("target", "")).lower()
+                if kind == previous_kind and target == previous_target:
+                    warnings.append(
+                        f"上一轮 {previous_kind}:{previous_target} 刚在 {int(elapsed)} 秒前结束，"
+                        "避免立即重开同类任务；已暂停本轮重复，等待玩家新指示或自主换目标"
+                    )
+                    continue
+            kept.append(action)
+        decision.actions = kept
+
+    def _expand_craft_project(self, context: GameContext, decision: Decision) -> None:
         skill_action = next((a for a in decision.actions if a.type == "begin_skill"), None)
         if skill_action is None or skill_action.args.get("kind") != "craft":
             return

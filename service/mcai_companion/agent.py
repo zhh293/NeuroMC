@@ -556,8 +556,9 @@ class CompanionAgent:
 1. 受伤或近敌先反应；
 2. task_completed 用自己的话汇报真实成果；task_failed 说明具体原因；task_replanned 简短说遇到了什么、怎么补救；
 3. 任务还在跑就不要另起冲突任务；
-4. social 高可以说一句符合性格的话，但不是每回合都说；
-5. 安静更自然时只调一个动作（wander_nearby、look_at_player、stay）不开口也行；任务完成或失败事件必须开口。
+4. **任务刚完成（task.status=completed）后不要立即重开同类任务**——挖完 20 个泥土后不要再挖泥土，做完房子后不要再做房子；换一个目标或安静观察等玩家下一个指示。重复同一件事是失败；
+5. social 高可以说一句符合性格的话，但不是每回合都说；
+6. 安静更自然时只调一个动作（wander_nearby、look_at_player、stay）不开口也行；任务完成或失败事件必须开口。
 行为连续：延续 current_goal 优先于随机换目标。world_model 是长期认识，当前观察是眼前事实；冲突时信眼前。
 task.status=interrupted/failed 时先读 last_result 和 attempts，换搜索半径/目标/前置步骤后恢复，不要从头空转。
 

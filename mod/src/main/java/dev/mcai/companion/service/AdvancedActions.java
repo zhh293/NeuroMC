@@ -414,16 +414,40 @@ final class AdvancedActions {
 
     private static List<BlockPos> blueprint(String kind, BlockPos anchor, int size) {
         List<BlockPos> positions = new ArrayList<>();
+        // Clamp size so the largest possible blueprint stays within the 32-block
+        // budget enforced by buildBlueprint. A 5x5 house with 3-tall walls + roof
+        // is ~5*5 (roof) + 4*5*3 (walls minus door) = 25 + 60 - 1 = 84; we cap
+        // size at 4 to stay under 32 budget for shelter.
+        int s = Math.max(1, Math.min(4, size));
         switch (kind) {
             case "marker" -> { for (int y = 0; y < size; y++) positions.add(anchor.above(y)); }
             case "wall" -> { for (int x = 0; x < size; x++) for (int y = 0; y < Math.min(3, size); y++) positions.add(anchor.offset(x, y, 0)); }
             case "floor" -> { for (int x = 0; x < size; x++) for (int z = 0; z < size; z++) positions.add(anchor.offset(x, 0, z)); }
             case "shelter" -> {
-                for (int x = 0; x < size; x++) for (int z = 0; z < size; z++) {
-                    if (x == 0 || z == 0 || x == size - 1 || z == size - 1) {
-                        positions.add(anchor.offset(x, 0, z));
-                        positions.add(anchor.offset(x, 1, z));
+                // Proper small house: floor + 3-tall walls + roof, with a 1x2 door
+                // gap on the +X face. Looks like a hut instead of a 1-tall fence ring.
+                int wallHeight = 3;
+                int doorZ = s / 2;  // door is on the +X wall, roughly centered in Z
+                // Floor
+                for (int x = 0; x < s; x++) for (int z = 0; z < s; z++) {
+                    positions.add(anchor.offset(x, 0, z));
+                }
+                // Walls (skip door gap on +X face)
+                for (int y = 1; y <= wallHeight; y++) {
+                    for (int x = 0; x < s; x++) {
+                        for (int z = 0; z < s; z++) {
+                            boolean onPerimeter = (x == 0 || x == s - 1 || z == 0 || z == s - 1);
+                            if (!onPerimeter) continue;
+                            // Door gap: 1 wide (doorZ) and 2 tall (y=1, y=2) on +X face (x == s-1)
+                            boolean isDoorBlock = (x == s - 1 && z == doorZ && (y == 1 || y == 2));
+                            if (isDoorBlock) continue;
+                            positions.add(anchor.offset(x, y, z));
+                        }
                     }
+                }
+                // Roof: cover top
+                for (int x = 0; x < s; x++) for (int z = 0; z < s; z++) {
+                    positions.add(anchor.offset(x, wallHeight + 1, z));
                 }
             }
             default -> { }
